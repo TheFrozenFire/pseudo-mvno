@@ -50,6 +50,7 @@ type Tower struct {
 	seq     uint64
 	waiters map[string]chan *diam.Message
 	plmn    []byte
+	data    *dataPlane
 }
 
 // Connect completes the capabilities exchange on conn. conn is the side of the link
@@ -114,14 +115,19 @@ func (t *Tower) Connect(conn net.Conn) error {
 	return nil
 }
 
-// Close closes the Diameter connection.
+// Close closes the Diameter connection and the user-plane session.
 func (t *Tower) Close() {
 	t.mu.Lock()
 	c := t.conn
 	t.conn = nil
+	d := t.data
+	t.data = nil
 	t.mu.Unlock()
 	if c != nil {
 		c.Close()
+	}
+	if d != nil {
+		_ = d.conn.Close()
 	}
 }
 
