@@ -20,3 +20,6 @@ go.work.sum
 
 # Dependencies vendored on purpose are committed; the default tree is not vendored
 vendor/
+
+# Inspection copies. Kept on disk, not in git.
+data/
