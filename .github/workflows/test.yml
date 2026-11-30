@@ -19,6 +19,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: pseudo-mvno/go.mod
+          cache-dependency-path: pseudo-mvno/go.sum
       - run: go test ./...
         working-directory: pseudo-mvno
       - run: go build ./...
