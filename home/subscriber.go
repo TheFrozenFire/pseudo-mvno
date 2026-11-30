@@ -3,19 +3,14 @@ package home
 
 import "fmt"
 
-// Vector is the authentication material the home service returns for one subscriber.
-type Vector struct {
-	RAND  []byte
-	XRES  []byte
-	AUTN  []byte
-	KASME []byte
-}
-
 // Subscriber is one IMSI the home service can authenticate.
+// K and OPc are the subscriber key and the operator variant. The service
+// derives each authentication vector from them; it does not store one.
 type Subscriber struct {
 	IMSI   string
 	MSISDN string
-	Vector Vector
+	K      []byte
+	OPc    []byte
 }
 
 func validateSubscriber(sub Subscriber) error {
@@ -25,8 +20,8 @@ func validateSubscriber(sub Subscriber) error {
 	if sub.MSISDN == "" {
 		return fmt.Errorf("subscriber %s has no MSISDN", sub.IMSI)
 	}
-	if len(sub.Vector.RAND) != 16 || len(sub.Vector.XRES) != 8 || len(sub.Vector.AUTN) != 16 || len(sub.Vector.KASME) != 32 {
-		return fmt.Errorf("subscriber %s vector must be RAND 16, XRES 8, AUTN 16, KASME 32 bytes", sub.IMSI)
+	if len(sub.K) != 16 || len(sub.OPc) != 16 {
+		return fmt.Errorf("subscriber %s key and OPc are 16 bytes", sub.IMSI)
 	}
 	return nil
 }
@@ -43,12 +38,17 @@ func digits(s string, max int) bool {
 	return true
 }
 
-func copySubscriber(sub Subscriber) Subscriber {
-	sub.Vector = Vector{
-		RAND:  append([]byte(nil), sub.Vector.RAND...),
-		XRES:  append([]byte(nil), sub.Vector.XRES...),
-		AUTN:  append([]byte(nil), sub.Vector.AUTN...),
-		KASME: append([]byte(nil), sub.Vector.KASME...),
+type record struct {
+	msisdn string
+	k      []byte
+	opc    []byte
+	seq    uint64
+}
+
+func newRecord(sub Subscriber) *record {
+	return &record{
+		msisdn: sub.MSISDN,
+		k:      append([]byte(nil), sub.K...),
+		opc:    append([]byte(nil), sub.OPc...),
 	}
-	return sub
 }

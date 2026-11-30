@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/TheFrozenFire/pseudo-mvno/gateway"
-	"github.com/TheFrozenFire/pseudo-mvno/handset"
 	"github.com/TheFrozenFire/pseudo-mvno/link"
 )
 
@@ -25,11 +24,12 @@ func TestHandsetTrafficCrossesTheGateway(t *testing.T) {
 			p := startPeers(t, testSubscriber(), link.Params{})
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
-			if _, err := (handset.Handset{IMSI: imsi}).Attach(ctx, p.tower); err != nil {
+			phone := testHandset(t, testCredential())
+			if err := phone.Attach(ctx, p.tower); err != nil {
 				t.Fatalf("Attach: %v", err)
 			}
 			gw, _ := openUserPlane(t, p, ctx, tc.params)
-			h := handset.Handset{IMSI: imsi}
+			h := phone
 			if err := h.Send(ctx, p.tower, gwAddr, []byte("hello")); err != nil {
 				t.Fatalf("Send: %v", err)
 			}
@@ -58,7 +58,8 @@ func TestDroppedUserPlaneSegmentDoesNotArrive(t *testing.T) {
 	p := startPeers(t, testSubscriber(), link.Params{})
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	if _, err := (handset.Handset{IMSI: imsi}).Attach(ctx, p.tower); err != nil {
+	h := testHandset(t, testCredential())
+	if err := h.Attach(ctx, p.tower); err != nil {
 		t.Fatalf("Attach: %v", err)
 	}
 	gw, _ := openUserPlane(t, p, ctx, link.Params{Disposition: func(seq int) link.Disposition {
@@ -67,7 +68,6 @@ func TestDroppedUserPlaneSegmentDoesNotArrive(t *testing.T) {
 		}
 		return link.Disposition{}
 	}})
-	h := handset.Handset{IMSI: imsi}
 	dst := net.IPv4(10, 8, 0, 1)
 	if err := h.Send(ctx, p.tower, dst, []byte("one")); err != nil {
 		t.Fatalf("Send one: %v", err)

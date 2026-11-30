@@ -3,12 +3,14 @@ package tower
 
 import (
 	"context"
+	"crypto/subtle"
 	"errors"
 	"fmt"
 	"net"
 	"sync"
 	"time"
 
+	"github.com/TheFrozenFire/pseudo-mvno/nas"
 	"github.com/fiorix/go-diameter/v4/diam"
 	"github.com/fiorix/go-diameter/v4/diam/avp"
 	"github.com/fiorix/go-diameter/v4/diam/datatype"
@@ -30,13 +32,33 @@ const (
 // ErrUnknownSubscriber is returned when the home service has no record for the IMSI.
 var ErrUnknownSubscriber = errors.New("unknown subscriber")
 
-// Result is what a successful attach returns to the handset.
+// ErrMACFailure is returned when the eUICC rejects the authentication token.
+var ErrMACFailure = errors.New("mac failure")
+
+// ErrSynchFailure is returned when the sequence numbers still disagree after re-synchronisation.
+var ErrSynchFailure = errors.New("synchronisation failure")
+
+// ErrNonEPSAuthentication is returned when the challenge is not an EPS challenge.
+var ErrNonEPSAuthentication = errors.New("non-EPS authentication unacceptable")
+
+// ErrAuthenticationRejected is returned when the card's response does not match the expected response.
+var ErrAuthenticationRejected = errors.New("authentication rejected")
+
+// UE is the handset at the NAS end of this tower.
+type UE interface {
+	IMSI() (string, error)
+	NAS(pdu []byte) ([]byte, error)
+}
+
+// Result is what a successful attach leaves with the tower.
+// The handset's response is checked here. The ASME key stays on the tower.
 type Result struct {
-	RAND   []byte
-	XRES   []byte
-	AUTN   []byte
-	KASME  []byte
 	MSISDN string
+}
+
+type epsSecurity struct {
+	kasme  []byte
+	msisdn string
 }
 
 // Tower is one visited MME. It speaks Diameter to the home service.
@@ -50,6 +72,7 @@ type Tower struct {
 	seq     uint64
 	waiters map[string]chan *diam.Message
 	plmn    []byte
+	sec     map[string]epsSecurity
 	data    *dataPlane
 }
 
@@ -110,6 +133,7 @@ func (t *Tower) Connect(conn net.Conn) error {
 	t.mu.Lock()
 	t.conn = c
 	t.waiters = make(map[string]chan *diam.Message)
+	t.sec = make(map[string]epsSecurity)
 	t.plmn = append([]byte(nil), t.VisitedPLMN...)
 	t.mu.Unlock()
 	return nil
@@ -131,9 +155,13 @@ func (t *Tower) Close() {
 	}
 }
 
-// Attach asks the home service to authenticate imsi and record this tower as its location.
-func (t *Tower) Attach(ctx context.Context, imsi string) (Result, error) {
+// Attach authenticates ue and, once the card's response matches, records this tower as its location.
+func (t *Tower) Attach(ctx context.Context, ue UE) (Result, error) {
 	if err := ctx.Err(); err != nil {
+		return Result{}, err
+	}
+	imsi, err := ue.IMSI()
+	if err != nil {
 		return Result{}, err
 	}
 	t.mu.Lock()
@@ -157,21 +185,52 @@ func (t *Tower) Attach(ctx context.Context, imsi string) (Result, error) {
 		}
 	}()
 
-	aiaMsg, err := t.exchange(ctx, c, meta, diam.AuthenticationInformation, imsi, func(m *diam.Message) {
-		m.NewAVP(avp.VisitedPLMNID, avp.Mbit, vendor3GPP, datatype.OctetString(t.plmn))
-		m.NewAVP(avp.RequestedEUTRANAuthenticationInfo, avp.Mbit, vendor3GPP, &diam.GroupedAVP{
-			AVP: []*diam.AVP{
-				diam.NewAVP(avp.NumberOfRequestedVectors, avp.Mbit, vendor3GPP, datatype.Unsigned32(vectorsRequested)),
-				diam.NewAVP(avp.ImmediateResponsePreferred, avp.Mbit, vendor3GPP, datatype.Unsigned32(immediateResponse)),
-			},
-		})
-	})
+	vector, err := t.authentication(ctx, c, meta, imsi, nil)
 	if err != nil {
 		return Result{}, err
 	}
-	vector, err := vectorFromAIA(aiaMsg)
-	if err != nil {
-		return Result{}, err
+	var kasme []byte
+	for attempt := 0; attempt < 2; attempt++ {
+		request, err := nas.AuthenticationRequest(0, vector.RAND, vector.AUTN)
+		if err != nil {
+			return Result{}, err
+		}
+		response, err := ue.NAS(request)
+		if err != nil {
+			return Result{}, err
+		}
+		if res, ok, err := authenticationResponse(response); err != nil {
+			return Result{}, err
+		} else if ok {
+			if subtle.ConstantTimeCompare(res, vector.XRES) != 1 {
+				return Result{}, ErrAuthenticationRejected
+			}
+			kasme = vector.KASME
+			break
+		}
+		cause, auts, err := nas.ParseAuthenticationFailure(response)
+		if err != nil {
+			return Result{}, err
+		}
+		switch cause {
+		case nas.CauseMACFailure:
+			return Result{}, ErrMACFailure
+		case nas.CauseNonEPSAuthenticationUnacceptable:
+			return Result{}, ErrNonEPSAuthentication
+		case nas.CauseSynchFailure:
+			if attempt == 1 {
+				return Result{}, ErrSynchFailure
+			}
+			vector, err = t.authentication(ctx, c, meta, imsi, append(append([]byte{}, vector.RAND...), auts...))
+			if err != nil {
+				return Result{}, err
+			}
+		default:
+			return Result{}, fmt.Errorf("EMM cause %d", cause)
+		}
+	}
+	if kasme == nil {
+		return Result{}, ErrSynchFailure
 	}
 
 	ulaMsg, err := t.exchange(ctx, c, meta, diam.UpdateLocation, imsi, func(m *diam.Message) {
@@ -186,8 +245,58 @@ func (t *Tower) Attach(ctx context.Context, imsi string) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
-	vector.MSISDN = msisdn
-	return vector, nil
+	t.mu.Lock()
+	t.sec[imsi] = epsSecurity{kasme: append([]byte(nil), kasme...), msisdn: msisdn}
+	t.mu.Unlock()
+	return Result{MSISDN: msisdn}, nil
+}
+
+// KASME returns the ASME key this tower derived for imsi.
+func (t *Tower) KASME(imsi string) ([]byte, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	sec, ok := t.sec[imsi]
+	if !ok {
+		return nil, false
+	}
+	return append([]byte(nil), sec.kasme...), true
+}
+
+// MSISDN returns the directory number the home service sent for imsi.
+func (t *Tower) MSISDN(imsi string) (string, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	sec, ok := t.sec[imsi]
+	if !ok {
+		return "", false
+	}
+	return sec.msisdn, true
+}
+
+func (t *Tower) authentication(ctx context.Context, c diam.Conn, meta *smpeer.Metadata, imsi string, resync []byte) (vector, error) {
+	msg, err := t.exchange(ctx, c, meta, diam.AuthenticationInformation, imsi, func(m *diam.Message) {
+		m.NewAVP(avp.VisitedPLMNID, avp.Mbit, vendor3GPP, datatype.OctetString(t.plmn))
+		info := []*diam.AVP{
+			diam.NewAVP(avp.NumberOfRequestedVectors, avp.Mbit, vendor3GPP, datatype.Unsigned32(vectorsRequested)),
+			diam.NewAVP(avp.ImmediateResponsePreferred, avp.Mbit, vendor3GPP, datatype.Unsigned32(immediateResponse)),
+		}
+		if len(resync) != 0 {
+			info = append(info, diam.NewAVP(avp.ResynchronizationInfo, avp.Mbit, vendor3GPP, datatype.OctetString(resync)))
+		}
+		m.NewAVP(avp.RequestedEUTRANAuthenticationInfo, avp.Mbit, vendor3GPP, &diam.GroupedAVP{AVP: info})
+	})
+	if err != nil {
+		return vector{}, err
+	}
+	return vectorFromAIA(msg)
+}
+
+func authenticationResponse(pdu []byte) (res []byte, ok bool, err error) {
+	if len(pdu) >= 2 && pdu[1] == 0x53 {
+		res, err = nas.ParseAuthenticationResponse(pdu)
+		return res, err == nil, err
+	}
+	return nil, false, nil
 }
 
 func (t *Tower) exchange(ctx context.Context, c diam.Conn, meta *smpeer.Metadata, cmd uint32, imsi string, extra func(*diam.Message)) (*diam.Message, error) {
@@ -291,22 +400,29 @@ type aia struct {
 	Infos      []authenticationInfo `avp:"Authentication-Info"`
 }
 
-func vectorFromAIA(m *diam.Message) (Result, error) {
+type vector struct {
+	RAND  []byte
+	XRES  []byte
+	AUTN  []byte
+	KASME []byte
+}
+
+func vectorFromAIA(m *diam.Message) (vector, error) {
 	var ans aia
 	if err := m.Unmarshal(&ans); err != nil {
-		return Result{}, err
+		return vector{}, err
 	}
 	if err := checkResult(ans.ResultCode); err != nil {
-		return Result{}, err
+		return vector{}, err
 	}
 	if len(ans.Infos) == 0 {
-		return Result{}, errors.New("authentication answer has no vector")
+		return vector{}, errors.New("authentication answer has no vector")
 	}
 	v := ans.Infos[0].Vector
-	if len(v.RAND) == 0 || len(v.XRES) == 0 || len(v.AUTN) == 0 || len(v.KASME) == 0 {
-		return Result{}, errors.New("authentication answer has no vector")
+	if len(v.RAND) != 16 || len(v.XRES) == 0 || len(v.AUTN) != 16 || len(v.KASME) != 32 {
+		return vector{}, errors.New("authentication answer has no vector")
 	}
-	return Result{
+	return vector{
 		RAND:  append([]byte(nil), v.RAND...),
 		XRES:  append([]byte(nil), v.XRES...),
 		AUTN:  append([]byte(nil), v.AUTN...),

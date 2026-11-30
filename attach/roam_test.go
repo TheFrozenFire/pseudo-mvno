@@ -6,7 +6,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/TheFrozenFire/pseudo-mvno/handset"
 	"github.com/TheFrozenFire/pseudo-mvno/home"
 	"github.com/TheFrozenFire/pseudo-mvno/link"
 	"github.com/TheFrozenFire/pseudo-mvno/tower"
@@ -74,27 +73,27 @@ func TestRoamingPartnerAttachesOnItsOwnLink(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	phone := handset.Handset{IMSI: sub.IMSI}
-	if _, err := phone.Attach(ctx, visited); err != nil {
+	phone := testHandset(t, testCredential())
+	if err := phone.Attach(ctx, visited); err != nil {
 		t.Fatalf("visited Attach: %v", err)
 	}
+	keysMatch(t, phone, visited)
 	host, ok := svc.Location(sub.IMSI)
 	if !ok || host != towerHost {
 		t.Fatalf("location after visited attach = %q, ok %v", host, ok)
 	}
+	first, _ := phone.KASME()
 
-	got, err := phone.Attach(ctx, partner)
-	if err != nil {
+	if err := phone.Attach(ctx, partner); err != nil {
 		t.Fatalf("partner Attach: %v", err)
 	}
-	if !bytes.Equal(got.RAND, sub.Vector.RAND) ||
-		!bytes.Equal(got.XRES, sub.Vector.XRES) ||
-		!bytes.Equal(got.AUTN, sub.Vector.AUTN) ||
-		!bytes.Equal(got.KASME, sub.Vector.KASME) {
-		t.Fatalf("vector RAND %x XRES %x AUTN %x KASME %x", got.RAND, got.XRES, got.AUTN, got.KASME)
+	keysMatch(t, phone, partner)
+	second, _ := phone.KASME()
+	if bytes.Equal(first, second) {
+		t.Fatal("roaming attach reused the visited KASME")
 	}
-	if got.MSISDN != sub.MSISDN {
-		t.Fatalf("MSISDN = %q, want %q", got.MSISDN, sub.MSISDN)
+	if got, ok := partner.MSISDN(sub.IMSI); !ok || got != sub.MSISDN {
+		t.Fatalf("MSISDN = %q, ok %v", got, ok)
 	}
 	host, ok = svc.Location(sub.IMSI)
 	if !ok || host != partnerHost {

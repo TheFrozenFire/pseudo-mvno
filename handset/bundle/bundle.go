@@ -7,8 +7,9 @@
 // matches. The IMSI comes from the enabled profile. The settings come from
 // the bundle.
 //
-// Authentication keys stay in the eUICC. This package has no type for them.
-// A profile is installed only when it was bound to this card's EID.
+// Authentication keys stay inside the eUICC. Personalize installs them on a
+// profile. Authenticate is the USIM command the handset sends; the key is
+// not returned. A profile is installed only when it was bound to this card's EID.
 // Download is a request that names the SM-DP+ and this card. The bundle
 // does not receive the profile contents.
 package bundle

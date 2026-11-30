@@ -3,6 +3,8 @@ package bundle
 import (
 	"errors"
 	"fmt"
+
+	"github.com/TheFrozenFire/pseudo-mvno/aka"
 )
 
 // ErrWrongCard means the profile was bound to a different eUICC.
@@ -20,10 +22,26 @@ type Profile struct {
 	BoundEID string
 }
 
+// Credential is the subscriber key provisioned onto one profile.
+// AcceptedSEQ is the highest SEQ already stored at index 0. Zero means none have been accepted.
+type Credential struct {
+	K           []byte
+	OPc         []byte
+	AcceptedSEQ uint64
+}
+
+type profile struct {
+	public Profile
+	k      []byte
+	opc    []byte
+	seq    [aka.Indices]uint64
+	keyed  bool
+}
+
 // EUICC is the handset's eSIM. It stores profiles and enables at most one.
 type EUICC struct {
 	eid      string
-	profiles map[string]Profile
+	profiles map[string]*profile
 	enabled  string
 }
 
@@ -32,7 +50,7 @@ func NewEUICC(eid string) (*EUICC, error) {
 	if len(eid) != 32 || !digits(eid) {
 		return nil, fmt.Errorf("EID %q must be 32 digits", eid)
 	}
-	return &EUICC{eid: eid, profiles: make(map[string]Profile)}, nil
+	return &EUICC{eid: eid, profiles: make(map[string]*profile)}, nil
 }
 
 // EID returns this card's identifier.
@@ -51,7 +69,31 @@ func (c *EUICC) Install(p Profile) error {
 	}
 	p.Operator.GID1 = append([]byte(nil), p.Operator.GID1...)
 	p.Operator.GID2 = append([]byte(nil), p.Operator.GID2...)
-	c.profiles[p.ICCID] = p
+	c.profiles[p.ICCID] = &profile{public: p}
+	return nil
+}
+
+// Personalize stores the subscriber key on an installed profile.
+func (c *EUICC) Personalize(iccid string, cred Credential) error {
+	p, ok := c.profiles[iccid]
+	if !ok {
+		return ErrUnknownProfile
+	}
+	if p.keyed {
+		return fmt.Errorf("profile %s already holds a key", iccid)
+	}
+	if len(cred.K) != 16 || len(cred.OPc) != 16 {
+		return errors.New("K and OPc are 16 bytes")
+	}
+	if cred.AcceptedSEQ >= 1<<43 {
+		return errors.New("accepted SEQ is out of range")
+	}
+	p.k = append([]byte(nil), cred.K...)
+	p.opc = append([]byte(nil), cred.OPc...)
+	if cred.AcceptedSEQ > 0 {
+		p.seq[0] = cred.AcceptedSEQ
+	}
+	p.keyed = true
 	return nil
 }
 
@@ -93,7 +135,7 @@ func (c *EUICC) Enabled() (Profile, bool) {
 	if c.enabled == "" {
 		return Profile{}, false
 	}
-	p := c.profiles[c.enabled]
+	p := c.profiles[c.enabled].public
 	p.Operator.GID1 = append([]byte(nil), p.Operator.GID1...)
 	p.Operator.GID2 = append([]byte(nil), p.Operator.GID2...)
 	return p, true

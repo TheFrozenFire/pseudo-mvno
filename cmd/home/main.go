@@ -3,7 +3,7 @@
 package main
 
 import (
-	"bytes"
+	"encoding/hex"
 	"flag"
 	"fmt"
 	"net"
@@ -21,18 +21,24 @@ func main() {
 	realm := flag.String("realm", "home.mvno.test", "Origin-Realm")
 	imsi := flag.String("imsi", "001010000000001", "subscriber IMSI")
 	msisdn := flag.String("msisdn", "15555550100", "subscriber MSISDN")
+	key := flag.String("k", "465b5ce8b199b49faa5f0a2ee238a6bc", "subscriber key K, hex")
+	opc := flag.String("opc", "cd63cb71954a9f4e48a5994e37a02baf", "operator variant OPc, hex")
 	latency := flag.Duration("latency", 0, "base delay applied to each sent segment")
 	flag.Parse()
+	k, err := hex.DecodeString(*key)
+	if err != nil || len(k) != 16 {
+		fail(fmt.Errorf("k is not 16 bytes"))
+	}
+	op, err := hex.DecodeString(*opc)
+	if err != nil || len(op) != 16 {
+		fail(fmt.Errorf("opc is not 16 bytes"))
+	}
 
 	svc, err := home.New(*host, *realm, []home.Subscriber{{
 		IMSI:   *imsi,
 		MSISDN: *msisdn,
-		Vector: home.Vector{
-			RAND:  bytes.Repeat([]byte{0x11}, 16),
-			XRES:  bytes.Repeat([]byte{0x22}, 8),
-			AUTN:  bytes.Repeat([]byte{0x33}, 16),
-			KASME: bytes.Repeat([]byte{0x44}, 32),
-		},
+		K:      k,
+		OPc:    op,
 	}})
 	if err != nil {
 		fail(err)

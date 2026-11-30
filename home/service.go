@@ -32,7 +32,7 @@ type Service struct {
 	srv *diam.Server
 
 	mu       sync.Mutex
-	subs     map[string]Subscriber
+	subs     map[string]*record
 	location map[string]string
 }
 
@@ -42,7 +42,7 @@ func New(host, realm string, subs []Subscriber) (*Service, error) {
 	if host == "" || realm == "" {
 		return nil, errors.New("home host and realm are required")
 	}
-	stored := make(map[string]Subscriber, len(subs))
+	stored := make(map[string]*record, len(subs))
 	for _, sub := range subs {
 		if err := validateSubscriber(sub); err != nil {
 			return nil, err
@@ -50,7 +50,7 @@ func New(host, realm string, subs []Subscriber) (*Service, error) {
 		if _, ok := stored[sub.IMSI]; ok {
 			return nil, fmt.Errorf("duplicate IMSI %s", sub.IMSI)
 		}
-		stored[sub.IMSI] = copySubscriber(sub)
+		stored[sub.IMSI] = newRecord(sub)
 	}
 	settings := &sm.Settings{
 		OriginHost:      datatype.DiameterIdentity(host),
@@ -103,9 +103,15 @@ func (s *Service) Location(imsi string) (host string, ok bool) {
 	return host, ok
 }
 
+type requestedEUTRAN struct {
+	Resync datatype.OctetString `avp:"Re-synchronization-Info"`
+}
+
 type air struct {
-	SessionID datatype.UTF8String `avp:"Session-Id"`
-	UserName  datatype.UTF8String `avp:"User-Name"`
+	SessionID   datatype.UTF8String  `avp:"Session-Id"`
+	UserName    datatype.UTF8String  `avp:"User-Name"`
+	VisitedPLMN datatype.OctetString `avp:"Visited-PLMN-Id"`
+	Requested   requestedEUTRAN      `avp:"Requested-EUTRAN-Authentication-Info"`
 }
 
 func (s *Service) handleAIR(c diam.Conn, m *diam.Message) {
@@ -114,11 +120,21 @@ func (s *Service) handleAIR(c diam.Conn, m *diam.Message) {
 		s.writeAnswer(c, m, diam.UnableToComply, sessionOf(m), nil)
 		return
 	}
+	imsi := string(req.UserName)
 	s.mu.Lock()
-	sub, ok := s.subs[string(req.UserName)]
+	_, ok := s.subs[imsi]
 	s.mu.Unlock()
 	if !ok {
 		s.writeAnswer(c, m, diam.UnknownUser, req.SessionID, nil)
+		return
+	}
+	if len(req.VisitedPLMN) != 3 {
+		s.writeAnswer(c, m, diam.UnableToComply, req.SessionID, nil)
+		return
+	}
+	randB, xres, autn, kasme, err := s.challenge(imsi, []byte(req.VisitedPLMN), []byte(req.Requested.Resync))
+	if err != nil {
+		s.writeAnswer(c, m, diam.UnableToComply, req.SessionID, nil)
 		return
 	}
 	s.writeAnswer(c, m, diam.Success, req.SessionID, func(a *diam.Message) {
@@ -126,10 +142,10 @@ func (s *Service) handleAIR(c diam.Conn, m *diam.Message) {
 			AVP: []*diam.AVP{
 				diam.NewAVP(avp.EUTRANVector, avp.Mbit, vendor3GPP, &diam.GroupedAVP{
 					AVP: []*diam.AVP{
-						diam.NewAVP(avp.RAND, avp.Mbit, vendor3GPP, datatype.OctetString(sub.Vector.RAND)),
-						diam.NewAVP(avp.XRES, avp.Mbit, vendor3GPP, datatype.OctetString(sub.Vector.XRES)),
-						diam.NewAVP(avp.AUTN, avp.Mbit, vendor3GPP, datatype.OctetString(sub.Vector.AUTN)),
-						diam.NewAVP(avp.KASME, avp.Mbit, vendor3GPP, datatype.OctetString(sub.Vector.KASME)),
+						diam.NewAVP(avp.RAND, avp.Mbit, vendor3GPP, datatype.OctetString(randB)),
+						diam.NewAVP(avp.XRES, avp.Mbit, vendor3GPP, datatype.OctetString(xres)),
+						diam.NewAVP(avp.AUTN, avp.Mbit, vendor3GPP, datatype.OctetString(autn)),
+						diam.NewAVP(avp.KASME, avp.Mbit, vendor3GPP, datatype.OctetString(kasme)),
 					},
 				}),
 			},
@@ -151,9 +167,13 @@ func (s *Service) handleULR(c diam.Conn, m *diam.Message) {
 	}
 	imsi := string(req.UserName)
 	s.mu.Lock()
-	sub, ok := s.subs[imsi]
+	rec, ok := s.subs[imsi]
 	if ok {
 		s.location[imsi] = string(req.OriginHost)
+	}
+	var msisdn string
+	if ok {
+		msisdn = rec.msisdn
 	}
 	s.mu.Unlock()
 	if !ok {
@@ -164,7 +184,7 @@ func (s *Service) handleULR(c diam.Conn, m *diam.Message) {
 		a.NewAVP(avp.ULAFlags, avp.Mbit, vendor3GPP, datatype.Unsigned32(ulaSeparationBit))
 		a.NewAVP(avp.SubscriptionData, avp.Mbit, vendor3GPP, &diam.GroupedAVP{
 			AVP: []*diam.AVP{
-				diam.NewAVP(avp.MSISDN, avp.Mbit, vendor3GPP, datatype.OctetString(sub.MSISDN)),
+				diam.NewAVP(avp.MSISDN, avp.Mbit, vendor3GPP, datatype.OctetString(msisdn)),
 				diam.NewAVP(avp.SubscriberStatus, avp.Mbit, vendor3GPP, datatype.Enumerated(serviceGranted)),
 				diam.NewAVP(avp.APNConfigurationProfile, avp.Mbit, vendor3GPP, &diam.GroupedAVP{
 					AVP: []*diam.AVP{
