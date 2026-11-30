@@ -94,22 +94,14 @@ func (c *conn) Write(p []byte) (int, error) {
 		return 0, os.ErrDeadlineExceeded
 	}
 	seq := c.seq
-	var d Disposition
-	if c.params.Disposition != nil {
-		d = c.params.Disposition(seq)
-	}
-	if d.Drop {
-		c.seq++
+	drop, ready := segmentReady(c.params, seq, time.Now())
+	c.seq++
+	if drop {
 		return len(p), nil
 	}
-	delay := c.params.Latency
-	if d.Delay > 0 {
-		delay += d.Delay
-	}
-	if err := c.out.enqueue(seq, time.Now().Add(delay), p); err != nil {
+	if err := c.out.enqueue(seq, ready, p); err != nil {
 		return 0, err
 	}
-	c.seq++
 	return len(p), nil
 }
 
