@@ -9,8 +9,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: pseudo-mvno
+      - uses: actions/checkout@v4
+        with:
+          repository: TheFrozenFire/go-diameter
+          ref: d2ed166075fe09ace48bca4057b467f657ff2200
+          path: go-diameter
       - uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          go-version-file: pseudo-mvno/go.mod
       - run: go test ./...
+        working-directory: pseudo-mvno
       - run: go build ./...
+        working-directory: pseudo-mvno
