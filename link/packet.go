@@ -10,10 +10,13 @@ import (
 
 // PacketPipe returns the two ends of a datagram link.
 //
-// Each WriteTo is one datagram. ReadFrom returns that datagram, or an error
-// once the link is closed and every queued datagram has been read. A dropped
+// Each WriteTo is one datagram. ReadFrom returns that datagram. A dropped
 // datagram is accepted by WriteTo and never arrives. Latency and extra delay
 // hold the datagram until its ready time; WriteTo itself does not wait.
+//
+// Close stops this end. The peer's ReadFrom stays open, as it would on a
+// UDP socket when the other process exits. Queued datagrams already written
+// can still be read.
 func PacketPipe(p Params) (net.PacketConn, net.PacketConn) {
 	aIn, bIn := newDgramQ(), newDgramQ()
 	a := &dgramConn{local: linkAddr{name: "a"}, in: aIn, out: bIn, params: p}
@@ -278,12 +281,17 @@ type dgramConn struct {
 	mu        sync.Mutex
 	seq       int
 	wdeadline time.Time
+	closed    bool
 }
 
 func (c *dgramConn) ReadFrom(p []byte) (int, net.Addr, error) { return c.in.readFrom(p) }
 
 func (c *dgramConn) WriteTo(p []byte, _ net.Addr) (int, error) {
 	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return 0, net.ErrClosed
+	}
 	if dl := c.wdeadline; !dl.IsZero() && !time.Now().Before(dl) {
 		c.mu.Unlock()
 		return 0, os.ErrDeadlineExceeded
@@ -302,8 +310,10 @@ func (c *dgramConn) WriteTo(p []byte, _ net.Addr) (int, error) {
 }
 
 func (c *dgramConn) Close() error {
+	c.mu.Lock()
+	c.closed = true
+	c.mu.Unlock()
 	c.in.close()
-	c.out.close()
 	return nil
 }
 
