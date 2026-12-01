@@ -1,10 +1,11 @@
-// Package link is a bidirectional byte pipe whose writes can be delayed,
-// dropped, or reordered.
+// Package link simulates a link that can delay, drop, or reorder delivery.
 //
-// Each Write is one segment. A segment is delivered to the peer after
-// Params.Latency plus any extra delay, in arrival order. A dropped segment
-// is accepted by Write and never arrives, so the peer's byte stream has a
-// hole where that segment was. The pipe does not retransmit.
+// Pipe is a byte stream. Each Write is one segment, delivered after
+// Params.Latency plus any extra delay. A dropped segment never arrives, so
+// the peer's byte stream has a hole there. The pipe does not retransmit.
+//
+// PacketPipe, PacketSwitch, and WrapPacket keep datagram boundaries. A
+// dropped datagram never arrives. Nothing here retransmits it.
 package link
 
 import (

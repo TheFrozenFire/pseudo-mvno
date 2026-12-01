@@ -13,6 +13,7 @@ import (
 
 	"github.com/TheFrozenFire/pseudo-mvno/home"
 	"github.com/TheFrozenFire/pseudo-mvno/link"
+	"github.com/TheFrozenFire/pseudo-mvno/sctp"
 )
 
 func main() {
@@ -23,7 +24,7 @@ func main() {
 	msisdn := flag.String("msisdn", "15555550100", "subscriber MSISDN")
 	key := flag.String("k", "465b5ce8b199b49faa5f0a2ee238a6bc", "subscriber key K, hex")
 	opc := flag.String("opc", "cd63cb71954a9f4e48a5994e37a02baf", "operator variant OPc, hex")
-	latency := flag.Duration("latency", 0, "base delay applied to each sent segment")
+	latency := flag.Duration("latency", 0, "base delay applied to each sent datagram")
 	flag.Parse()
 	k, err := hex.DecodeString(*key)
 	if err != nil || len(k) != 16 {
@@ -43,13 +44,18 @@ func main() {
 	if err != nil {
 		fail(err)
 	}
-	ln, err := net.Listen("tcp", *listen)
+	pc, err := net.ListenPacket("udp", *listen)
 	if err != nil {
+		fail(err)
+	}
+	ln, err := sctp.Listen(link.WrapPacket(pc, link.Params{Latency: *latency}))
+	if err != nil {
+		_ = pc.Close()
 		fail(err)
 	}
 	errc := make(chan error, 1)
 	go func() {
-		errc <- svc.Serve(link.WrapListener(ln, link.Params{Latency: *latency}))
+		errc <- svc.Serve(ln)
 	}()
 	fmt.Printf("listening %s\n", ln.Addr())
 

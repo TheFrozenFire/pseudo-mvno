@@ -12,6 +12,7 @@ import (
 	"github.com/TheFrozenFire/pseudo-mvno/handset/bundle"
 	"github.com/TheFrozenFire/pseudo-mvno/home"
 	"github.com/TheFrozenFire/pseudo-mvno/link"
+	"github.com/TheFrozenFire/pseudo-mvno/sctp"
 	"github.com/TheFrozenFire/pseudo-mvno/tower"
 )
 
@@ -113,17 +114,30 @@ func startPeers(t *testing.T, sub home.Subscriber, params link.Params) peers {
 	if err != nil {
 		t.Fatalf("home.New: %v", err)
 	}
-	serverConn, clientConn := link.Pipe(params)
+	serverPkt, clientPkt := link.PacketPipe(params)
+	ln, err := sctp.Listen(serverPkt)
+	if err != nil {
+		svc.Close()
+		t.Fatalf("Listen: %v", err)
+	}
 	errc := make(chan error, 1)
 	go func() {
-		errc <- svc.Serve(link.Listen(serverConn))
+		errc <- svc.Serve(ln)
 	}()
+	dialCtx, dialCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	conn, err := sctp.Dial(dialCtx, clientPkt, serverPkt.LocalAddr())
+	dialCancel()
+	if err != nil {
+		svc.Close()
+		t.Fatalf("Dial: %v", err)
+	}
 	tw := &tower.Tower{
 		Host:        towerHost,
 		Realm:       towerRealm,
 		VisitedPLMN: []byte{0x00, 0xF1, 0x10},
 	}
-	if err := tw.Connect(clientConn); err != nil {
+	if err := tw.Connect(conn); err != nil {
+		conn.Close()
 		svc.Close()
 		t.Fatalf("Connect: %v", err)
 	}
@@ -147,6 +161,12 @@ func TestHandsetAnswersTheChallengeBeforeLocationIsRecorded(t *testing.T) {
 	}{
 		{name: "immediate link"},
 		{name: "constant latency", params: link.Params{Latency: 10 * time.Millisecond}},
+		{name: "one dropped datagram", params: link.Params{Disposition: func(seq int) link.Disposition {
+			if seq == 0 {
+				return link.Disposition{Drop: true}
+			}
+			return link.Disposition{}
+		}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := startPeers(t, sub, tc.params)

@@ -3,11 +3,13 @@ package attach
 import (
 	"bytes"
 	"context"
+	"net"
 	"testing"
 	"time"
 
 	"github.com/TheFrozenFire/pseudo-mvno/home"
 	"github.com/TheFrozenFire/pseudo-mvno/link"
+	"github.com/TheFrozenFire/pseudo-mvno/sctp"
 	"github.com/TheFrozenFire/pseudo-mvno/tower"
 )
 
@@ -22,13 +24,18 @@ func TestRoamingPartnerAttachesOnItsOwnLink(t *testing.T) {
 	if err != nil {
 		t.Fatalf("home.New: %v", err)
 	}
-	sw := link.NewSwitch()
+	sw := link.NewPacketSwitch()
+	ln, err := sctp.Listen(sw)
+	if err != nil {
+		svc.Close()
+		t.Fatalf("Listen: %v", err)
+	}
 	errc := make(chan error, 1)
 	go func() {
-		errc <- svc.Serve(sw)
+		errc <- svc.Serve(ln)
 	}()
 
-	homeConn, err := sw.Dial(link.Params{})
+	homeConn, err := dialTower(sw, link.Params{})
 	if err != nil {
 		svc.Close()
 		t.Fatalf("Dial home tower: %v", err)
@@ -43,7 +50,7 @@ func TestRoamingPartnerAttachesOnItsOwnLink(t *testing.T) {
 		t.Fatalf("Connect visited: %v", err)
 	}
 
-	partnerConn, err := sw.Dial(link.Params{Latency: 10 * time.Millisecond})
+	partnerConn, err := dialTower(sw, link.Params{Latency: 10 * time.Millisecond})
 	if err != nil {
 		visited.Close()
 		svc.Close()
@@ -99,4 +106,14 @@ func TestRoamingPartnerAttachesOnItsOwnLink(t *testing.T) {
 	if !ok || host != partnerHost {
 		t.Fatalf("location after roaming attach = %q, ok %v", host, ok)
 	}
+}
+
+func dialTower(sw *link.PacketSwitch, p link.Params) (net.Conn, error) {
+	pc, err := sw.Dial(p)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return sctp.Dial(ctx, pc, sw.LocalAddr())
 }

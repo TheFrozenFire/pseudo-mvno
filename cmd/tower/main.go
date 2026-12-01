@@ -13,6 +13,7 @@ import (
 	"github.com/TheFrozenFire/pseudo-mvno/handset"
 	"github.com/TheFrozenFire/pseudo-mvno/handset/bundle"
 	"github.com/TheFrozenFire/pseudo-mvno/link"
+	"github.com/TheFrozenFire/pseudo-mvno/sctp"
 	"github.com/TheFrozenFire/pseudo-mvno/tower"
 )
 
@@ -31,7 +32,7 @@ func main() {
 	plmn := flag.String("plmn", "00f110", "visited PLMN, 3 octets in hex")
 	key := flag.String("k", defaultK, "subscriber key K, hex")
 	opc := flag.String("opc", defaultOPc, "operator variant OPc, hex")
-	latency := flag.Duration("latency", 0, "base delay applied to each sent segment")
+	latency := flag.Duration("latency", 0, "base delay applied to each sent datagram")
 	timeout := flag.Duration("timeout", 5*time.Second, "how long the attach may take")
 	flag.Parse()
 	if *addr == "" {
@@ -68,18 +69,26 @@ func main() {
 		fail(err)
 	}
 
-	raw, err := net.Dial("tcp", *addr)
+	raddr, err := net.ResolveUDPAddr("udp", *addr)
+	if err != nil {
+		fail(err)
+	}
+	pc, err := net.ListenPacket("udp", ":0")
+	if err != nil {
+		fail(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
+	defer cancel()
+	conn, err := sctp.Dial(ctx, link.WrapPacket(pc, link.Params{Latency: *latency}), raddr)
 	if err != nil {
 		fail(err)
 	}
 	tw := &tower.Tower{Host: *host, Realm: *realm, VisitedPLMN: visited}
-	if err := tw.Connect(link.Wrap(raw, link.Params{Latency: *latency})); err != nil {
+	if err := tw.Connect(conn); err != nil {
+		conn.Close()
 		fail(err)
 	}
 	defer tw.Close()
-
-	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
-	defer cancel()
 	b, err := bundle.New(
 		bundle.Match{MCCMNC: "00101"},
 		"internet",
