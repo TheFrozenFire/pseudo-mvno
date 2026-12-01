@@ -1,9 +1,11 @@
 // Package handset is the mobile equipment. It asks the eUICC to answer an
 // authentication challenge and derives KASME itself. It does not speak Diameter.
 //
-// The carrier bundle names the default access point and, when IMS is
-// configured, the IMS access point. Attach requests a PDN connection for
-// each. The tower opens one GTP-U tunnel per connection.
+// Bundle is the radio profile the handset OS selected. It names the default
+// access point and, when IMS is configured, the IMS access point. Attach
+// requests a PDN connection for each. The tower opens one GTP-U tunnel per
+// connection. The carrier app publishes a separate configuration after the
+// profile grants it privilege. Attach does not read that configuration.
 package handset
 
 import (
@@ -12,6 +14,7 @@ import (
 	"net"
 
 	"github.com/TheFrozenFire/pseudo-mvno/aka"
+	"github.com/TheFrozenFire/pseudo-mvno/handset/app"
 	"github.com/TheFrozenFire/pseudo-mvno/handset/bundle"
 	"github.com/TheFrozenFire/pseudo-mvno/nas"
 	"github.com/TheFrozenFire/pseudo-mvno/tower"
@@ -29,6 +32,8 @@ type Bearer struct {
 type Handset struct {
 	Card   *bundle.EUICC
 	Bundle bundle.Bundle
+	// App is the carrier application. Attach does not consult it.
+	App *app.App
 
 	serving []byte
 	kasme   []byte
@@ -40,7 +45,7 @@ type Handset struct {
 // Attach asks the tower to register this handset. The tower sends the
 // authentication challenge here, and sends Update-Location only after the
 // eUICC's response matches. The handset then requests the access points
-// named by its carrier bundle.
+// named by the OS radio profile.
 func (h *Handset) Attach(ctx context.Context, tw *tower.Tower) error {
 	if h.Card == nil {
 		return errors.New("handset has no eUICC")

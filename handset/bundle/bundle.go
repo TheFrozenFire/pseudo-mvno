@@ -1,23 +1,25 @@
-// Package bundle is the carrier software on a handset and the part of the
-// eUICC that software is allowed to see.
+// Package bundle is the handset OS carrier profile and the part of the eUICC
+// the handset is allowed to see.
 //
-// A bundle carries the handset settings for one operator: the default access
-// point, the IMS access point and IMS setting, and the entitlement server.
-// It applies only to the profile the eUICC currently has enabled, and only
-// when that profile's operator identity matches. The IMSI comes from the
-// enabled profile. The settings come from the bundle.
+// A bundle is the radio profile the OS selected for the enabled SIM. It
+// supplies the default access point, the IMS access point and IMS setting,
+// the message center, the entitlement server, and the ePDG. It applies only
+// when that profile's operator identity matches. It does not provision the
+// eUICC and it does not contact the entitlement server. The IMSI the modem
+// presents comes from the enabled profile.
 //
 // Authentication keys stay inside the eUICC. Personalize installs them on a
-// profile. Authenticate is the USIM command the handset sends; the key is
-// not returned. A profile is installed only when it was bound to this card's EID.
-// Download is a request that names the SM-DP+ and this card. The bundle
-// does not receive the profile contents.
+// profile. Authenticate is the USIM command the modem sends. A profile is
+// installed only when it was bound to this card's EID. A download is performed
+// by the platform, which talks to the SM-DP+ and writes the card. The carrier
+// app does not receive the profile package or the keys.
 package bundle
 
 import (
 	"bytes"
 	"errors"
 	"fmt"
+	"strings"
 )
 
 // ErrNoEnabledProfile means the eUICC has no profile enabled.
@@ -40,12 +42,13 @@ type Operator struct {
 }
 
 // Match is the operator identity this bundle is willing to configure.
-// Empty GID1, GID2, or SPN match any value.
+// Empty GID1, GID2, SPN, or IMSIPrefix match any value.
 type Match struct {
-	MCCMNC string
-	GID1   []byte
-	GID2   []byte
-	SPN    string
+	MCCMNC     string
+	GID1       []byte
+	GID2       []byte
+	SPN        string
+	IMSIPrefix string
 }
 
 // Settings is what the handset uses when the bundle applies.
@@ -56,7 +59,9 @@ type Settings struct {
 	APN               string
 	IMSAPN            string
 	IMS               string
+	MMS               string
 	EntitlementServer string
+	EPDG              string
 }
 
 // ProvisionRequest asks the handset to download a profile for this eUICC.
@@ -73,6 +78,8 @@ type Bundle struct {
 	imsAPN            string
 	ims               string
 	entitlementServer string
+	mms               string
+	epdg              string
 	smdp              string
 	matchingID        string
 }
@@ -99,10 +106,11 @@ func New(match Match, apn, imsAPN, ims, entitlementServer, smdp, matchingID stri
 	}
 	return Bundle{
 		match: Match{
-			MCCMNC: match.MCCMNC,
-			GID1:   append([]byte(nil), match.GID1...),
-			GID2:   append([]byte(nil), match.GID2...),
-			SPN:    match.SPN,
+			MCCMNC:     match.MCCMNC,
+			GID1:       append([]byte(nil), match.GID1...),
+			GID2:       append([]byte(nil), match.GID2...),
+			SPN:        match.SPN,
+			IMSIPrefix: match.IMSIPrefix,
 		},
 		apn:               apn,
 		imsAPN:            imsAPN,
@@ -111,6 +119,14 @@ func New(match Match, apn, imsAPN, ims, entitlementServer, smdp, matchingID stri
 		smdp:              smdp,
 		matchingID:        matchingID,
 	}, nil
+}
+
+// WithRadio records the message center and the ePDG. Both are handset
+// settings. Neither is an eUICC command.
+func (b Bundle) WithRadio(mms, epdg string) Bundle {
+	b.mms = mms
+	b.epdg = epdg
+	return b
 }
 
 // Settings reads the enabled profile and returns the handset configuration
@@ -123,7 +139,7 @@ func (b Bundle) Settings(card *EUICC) (Settings, error) {
 	if !ok {
 		return Settings{}, ErrNoEnabledProfile
 	}
-	if !applies(b.match, profile.Operator) {
+	if !applies(b.match, profile) {
 		return Settings{}, ErrDoesNotApply
 	}
 	return Settings{
@@ -132,7 +148,9 @@ func (b Bundle) Settings(card *EUICC) (Settings, error) {
 		APN:               b.apn,
 		IMSAPN:            b.imsAPN,
 		IMS:               b.ims,
+		MMS:               b.mms,
 		EntitlementServer: b.entitlementServer,
+		EPDG:              b.epdg,
 	}, nil
 }
 
@@ -147,7 +165,8 @@ func (b Bundle) RequestProvision(card *EUICC) (ProvisionRequest, error) {
 	return ProvisionRequest{EID: card.EID(), SMDP: b.smdp, MatchingID: b.matchingID}, nil
 }
 
-func applies(match Match, op Operator) bool {
+func applies(match Match, profile Profile) bool {
+	op := profile.Operator
 	if match.MCCMNC != op.MCCMNC {
 		return false
 	}
@@ -158,6 +177,9 @@ func applies(match Match, op Operator) bool {
 		return false
 	}
 	if match.GID2 != nil && !bytes.Equal(match.GID2, op.GID2) {
+		return false
+	}
+	if match.IMSIPrefix != "" && !strings.HasPrefix(profile.IMSI, match.IMSIPrefix) {
 		return false
 	}
 	return true

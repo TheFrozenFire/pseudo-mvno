@@ -3,6 +3,7 @@ package bundle
 import (
 	"errors"
 	"fmt"
+	"sort"
 
 	"github.com/TheFrozenFire/pseudo-mvno/aka"
 )
@@ -15,11 +16,16 @@ var ErrUnknownProfile = errors.New("profile is not installed")
 
 // Profile is one eSIM profile as the handset software can see it.
 // BoundEID is the eUICC the profile was prepared for.
+// Class selects the applet the carrier app reads. The modem does not use it.
+// Access lists the carrier-app certificate hashes in this profile's access
+// rules. Privilege is this list. An empty list grants none.
 type Profile struct {
 	ICCID    string
 	IMSI     string
 	Operator Operator
 	BoundEID string
+	Class    Class
+	Access   [][]byte
 }
 
 // Credential is the subscriber key provisioned onto one profile.
@@ -40,9 +46,11 @@ type profile struct {
 
 // EUICC is the handset's eSIM. It stores profiles and enables at most one.
 type EUICC struct {
-	eid      string
-	profiles map[string]*profile
-	enabled  string
+	eid          string
+	profiles     map[string]*profile
+	enabled      string
+	channels     map[int]Applet
+	holdChannels bool
 }
 
 // NewEUICC returns a card with no profiles. eid is the 32-digit eUICC identifier.
@@ -69,6 +77,7 @@ func (c *EUICC) Install(p Profile) error {
 	}
 	p.Operator.GID1 = append([]byte(nil), p.Operator.GID1...)
 	p.Operator.GID2 = append([]byte(nil), p.Operator.GID2...)
+	p.Access = copyAccess(p.Access)
 	c.profiles[p.ICCID] = &profile{public: p}
 	return nil
 }
@@ -132,13 +141,53 @@ func (c *EUICC) Delete(iccid string) error {
 
 // Enabled returns a copy of the enabled profile.
 func (c *EUICC) Enabled() (Profile, bool) {
-	if c.enabled == "" {
+	if c == nil || c.enabled == "" {
 		return Profile{}, false
 	}
-	p := c.profiles[c.enabled].public
+	return c.copyPublic(c.profiles[c.enabled].public), true
+}
+
+// Profile returns a copy of one installed profile.
+func (c *EUICC) Profile(iccid string) (Profile, bool) {
+	if c == nil {
+		return Profile{}, false
+	}
+	p, ok := c.profiles[iccid]
+	if !ok {
+		return Profile{}, false
+	}
+	return c.copyPublic(p.public), true
+}
+
+// ICCIDs lists the installed profiles.
+func (c *EUICC) ICCIDs() []string {
+	if c == nil {
+		return nil
+	}
+	out := make([]string, 0, len(c.profiles))
+	for iccid := range c.profiles {
+		out = append(out, iccid)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func (c *EUICC) copyPublic(p Profile) Profile {
 	p.Operator.GID1 = append([]byte(nil), p.Operator.GID1...)
 	p.Operator.GID2 = append([]byte(nil), p.Operator.GID2...)
-	return p, true
+	p.Access = copyAccess(p.Access)
+	return p
+}
+
+func copyAccess(access [][]byte) [][]byte {
+	if access == nil {
+		return nil
+	}
+	out := make([][]byte, len(access))
+	for i, cert := range access {
+		out[i] = append([]byte(nil), cert...)
+	}
+	return out
 }
 
 func validateProfile(p Profile) error {
