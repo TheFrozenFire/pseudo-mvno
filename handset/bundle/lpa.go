@@ -4,6 +4,9 @@ import (
 	"crypto/subtle"
 	"errors"
 	"strings"
+
+	"github.com/TheFrozenFire/pseudo-mvno/link"
+	"github.com/TheFrozenFire/pseudo-mvno/smdp"
 )
 
 var (
@@ -20,13 +23,13 @@ var (
 	ErrActivationCode = errors.New("activation code is incomplete")
 
 	// ErrInvalidMatchingID means the SM-DP+ rejected the matching ID.
-	ErrInvalidMatchingID = errors.New("matching ID is not valid")
+	ErrInvalidMatchingID = smdp.ErrInvalidMatchingID
 
 	// ErrEIDMismatch means the SM-DP+ refused this card's EID.
-	ErrEIDMismatch = errors.New("EID does not match")
+	ErrEIDMismatch = smdp.ErrEIDMismatch
 
 	// ErrNoProfile means the SM-DP+ has no profile for this request.
-	ErrNoProfile = errors.New("profile is not available")
+	ErrNoProfile = smdp.ErrNoProfile
 
 	// ErrTimeout means the caller stopped waiting. The card may already hold the profile.
 	ErrTimeout = errors.New("download timed out")
@@ -55,62 +58,6 @@ func (c ActivationCode) String() string {
 	return "LPA:1$" + c.SMDP + "$" + c.MatchingID
 }
 
-// Order is one profile an SM-DP+ will release for a matching ID.
-type Order struct {
-	MatchingID string
-	Profile    Profile
-	Credential Credential
-	// Reject is returned instead of the profile when set.
-	Reject error
-}
-
-// Manager is an SM-DP+. It releases a profile to the platform. It does not
-// talk to the carrier app.
-type Manager struct {
-	orders map[string]Order
-	calls  int
-}
-
-// NewManager returns an SM-DP+ holding the given orders.
-func NewManager(orders ...Order) *Manager {
-	m := &Manager{orders: make(map[string]Order, len(orders))}
-	for _, order := range orders {
-		order.Profile.Operator.GID1 = append([]byte(nil), order.Profile.Operator.GID1...)
-		order.Profile.Operator.GID2 = append([]byte(nil), order.Profile.Operator.GID2...)
-		order.Profile.Access = copyAccess(order.Profile.Access)
-		order.Credential.K = append([]byte(nil), order.Credential.K...)
-		order.Credential.OPc = append([]byte(nil), order.Credential.OPc...)
-		m.orders[order.MatchingID] = order
-	}
-	return m
-}
-
-// Calls is how many release requests this SM-DP+ has accepted.
-func (m *Manager) Calls() int {
-	if m == nil {
-		return 0
-	}
-	return m.calls
-}
-
-func (m *Manager) release(eid, matchingID string) (Profile, Credential, error) {
-	m.calls++
-	order, ok := m.orders[matchingID]
-	if !ok {
-		return Profile{}, Credential{}, ErrInvalidMatchingID
-	}
-	if order.Reject != nil {
-		return Profile{}, Credential{}, order.Reject
-	}
-	if order.Profile.ICCID == "" {
-		return Profile{}, Credential{}, ErrNoProfile
-	}
-	if order.Profile.BoundEID != eid {
-		return Profile{}, Credential{}, ErrEIDMismatch
-	}
-	return order.Profile, order.Credential, nil
-}
-
 // Outcome is what the platform tells the carrier app. It names an ICCID or
 // says the result was ambiguous. It does not carry a profile package or a key.
 type Outcome struct {
@@ -131,7 +78,7 @@ type Subscription struct {
 type Platform struct {
 	card      *EUICC
 	cert      []byte
-	managers  map[string]*Manager
+	servers   map[string]*smdp.Server
 	off       bool
 	slow      bool
 	ambiguous bool
@@ -141,18 +88,18 @@ type Platform struct {
 // hash. Privilege is whether an enabled profile's access rules contain it.
 func NewPlatform(card *EUICC, cert []byte) *Platform {
 	return &Platform{
-		card:     card,
-		cert:     append([]byte(nil), cert...),
-		managers: map[string]*Manager{},
+		card:    card,
+		cert:    append([]byte(nil), cert...),
+		servers: map[string]*smdp.Server{},
 	}
 }
 
-// AddManager registers the SM-DP+ at address.
-func (p *Platform) AddManager(address string, m *Manager) {
+// AddSMDP registers the SM-DP+ the handset reaches at address.
+func (p *Platform) AddSMDP(address string, server *smdp.Server) {
 	if p == nil {
 		return
 	}
-	p.managers[address] = m
+	p.servers[address] = server
 }
 
 // SetOff marks the eUICC powered down. A nil card is a missing eUICC, which
@@ -180,10 +127,10 @@ func (p *Platform) SetAmbiguous(ambiguous bool) {
 	p.ambiguous = ambiguous
 }
 
-// Download asks the SM-DP+ named by code to release a profile, then installs
-// it on the card. switchAfter enables the new profile. An enabled profile
-// must already have been deactivated. Keys are stored on the card and are
-// not part of the outcome.
+// Download asks the SM-DP+ named by code to authenticate this card and release
+// a profile. switchAfter enables the new profile. An enabled profile must
+// already have been deactivated. Keys are stored on the card and are not part
+// of the outcome.
 func (p *Platform) Download(code ActivationCode, switchAfter bool) (Outcome, error) {
 	if p == nil || p.card == nil {
 		return Outcome{}, ErrNoCard
@@ -197,24 +144,26 @@ func (p *Platform) Download(code ActivationCode, switchAfter bool) (Outcome, err
 	if p.card.enabled != "" {
 		return Outcome{}, ErrActiveProfile
 	}
-	manager := p.managers[code.SMDP]
-	if manager == nil {
+	server := p.servers[code.SMDP]
+	if server == nil {
 		return Outcome{}, ErrNoProfile
 	}
-	profile, cred, err := manager.release(p.card.eid, code.MatchingID)
+	left, right := link.Pipe(link.Params{})
+	errc := make(chan error, 1)
+	go func() {
+		errc <- server.ServeConn(right)
+	}()
+	meta, err := smdp.Exchange(left, euiccSession{card: p.card}, code.SMDP, code.MatchingID)
+	srvErr := <-errc
 	if err != nil {
 		return Outcome{}, err
 	}
-	if err := p.card.Install(profile); err != nil {
-		return Outcome{}, err
-	}
-	if err := p.card.Personalize(profile.ICCID, cred); err != nil {
-		_ = p.card.Delete(profile.ICCID)
-		return Outcome{}, err
+	if srvErr != nil {
+		return Outcome{}, srvErr
 	}
 	enabled := false
 	if switchAfter {
-		if err := p.card.Enable(profile.ICCID); err != nil {
+		if err := p.card.Enable(meta.ICCID); err != nil {
 			return Outcome{}, err
 		}
 		enabled = true
@@ -225,7 +174,7 @@ func (p *Platform) Download(code ActivationCode, switchAfter bool) (Outcome, err
 	if p.ambiguous {
 		return Outcome{Ambiguous: true}, nil
 	}
-	return Outcome{ICCID: profile.ICCID, Enabled: enabled}, nil
+	return Outcome{ICCID: meta.ICCID, Enabled: enabled}, nil
 }
 
 // Delete removes a subscription the app is allowed to manage.

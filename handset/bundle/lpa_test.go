@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/TheFrozenFire/pseudo-mvno/handset/bundle"
+	"github.com/TheFrozenFire/pseudo-mvno/smdp"
 )
 
 func TestActivationCodeNamesTheSMDPAndTheMatchingID(t *testing.T) {
@@ -26,13 +27,12 @@ func TestActivationCodeNamesTheSMDPAndTheMatchingID(t *testing.T) {
 
 func TestDownloadRefusesAnEnabledProfileBeforeCallingTheSMDP(t *testing.T) {
 	card := cardWithEnabledProfile(t)
-	manager := bundle.NewManager(downloadOrder(eid, "8900101200000000002", "001010000000002", nil))
-	lpa := platformFor(card, nil, manager)
+	lpa, server := attachServer(t, card, nil, downloadOrder(eid, "8900101200000000002", "001010000000002", nil))
 	if _, err := lpa.Download(code(), true); !errors.Is(err, bundle.ErrActiveProfile) {
 		t.Fatalf("download: %v", err)
 	}
-	if manager.Calls() != 0 {
-		t.Fatalf("SM-DP+ calls %d", manager.Calls())
+	if server.Sessions() != 0 {
+		t.Fatalf("SM-DP+ sessions %d", server.Sessions())
 	}
 	if _, ok := card.Profile("8900101200000000002"); ok {
 		t.Fatal("profile was installed")
@@ -44,8 +44,7 @@ func TestSwitchAfterDownloadEnablesTheProfileAndPlantsTheKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	manager := bundle.NewManager(downloadOrder(eid, "8900101200000000002", "001010000000002", nil))
-	lpa := platformFor(card, nil, manager)
+	lpa, server := attachServer(t, card, nil, downloadOrder(eid, "8900101200000000002", "001010000000002", nil))
 	out, err := lpa.Download(code(), true)
 	if err != nil {
 		t.Fatal(err)
@@ -57,7 +56,7 @@ func TestSwitchAfterDownloadEnablesTheProfileAndPlantsTheKey(t *testing.T) {
 		t.Fatalf("outcome has %d fields", fields)
 	}
 	enabled, ok := card.Enabled()
-	if !ok || enabled.ICCID != out.ICCID {
+	if !ok || enabled.ICCID != out.ICCID || enabled.BoundEID != eid {
 		t.Fatalf("enabled %+v", enabled)
 	}
 	resp, err := card.Authenticate(epsCommand(t, testCredential()))
@@ -67,6 +66,15 @@ func TestSwitchAfterDownloadEnablesTheProfileAndPlantsTheKey(t *testing.T) {
 	if resp[0] != 0xdb || resp[len(resp)-2] != 0x90 {
 		t.Fatalf("authenticate %x", resp)
 	}
+	if err := card.Disable(out.ICCID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lpa.Download(code(), true); !errors.Is(err, smdp.ErrAlreadyDownloaded) {
+		t.Fatalf("second download: %v", err)
+	}
+	if server.Sessions() != 2 {
+		t.Fatalf("sessions %d", server.Sessions())
+	}
 }
 
 func TestDownloadWithoutSwitchLeavesTheProfileDisabled(t *testing.T) {
@@ -74,7 +82,7 @@ func TestDownloadWithoutSwitchLeavesTheProfileDisabled(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	lpa := platformFor(card, nil, bundle.NewManager(downloadOrder(eid, "8900101200000000002", "001010000000002", nil)))
+	lpa, _ := attachServer(t, card, nil, downloadOrder(eid, "8900101200000000002", "001010000000002", nil))
 	out, err := lpa.Download(code(), false)
 	if err != nil {
 		t.Fatal(err)
@@ -93,15 +101,16 @@ func TestDownloadWithoutSwitchLeavesTheProfileDisabled(t *testing.T) {
 func TestSMDPRejectionDoesNotInstall(t *testing.T) {
 	cases := []struct {
 		name    string
-		order   bundle.Order
+		order   smdp.Order
 		code    bundle.ActivationCode
 		want    error
 		address string
+		dials   bool
 	}{
-		{name: "matching ID", order: downloadOrder(eid, "8900101200000000002", imsi, nil), code: bundle.ActivationCode{SMDP: "smdp.mvno.test", MatchingID: "missing"}, want: bundle.ErrInvalidMatchingID, address: "smdp.mvno.test"},
-		{name: "EID", order: downloadOrder(other, "8900101200000000002", imsi, nil), code: code(), want: bundle.ErrEIDMismatch, address: "smdp.mvno.test"},
-		{name: "no profile", order: bundle.Order{MatchingID: "match-1"}, code: code(), want: bundle.ErrNoProfile, address: "smdp.mvno.test"},
-		{name: "unknown server", order: downloadOrder(eid, "8900101200000000002", imsi, nil), code: code(), want: bundle.ErrNoProfile, address: "other.mvno.test"},
+		{name: "matching ID", order: downloadOrder(eid, "8900101200000000002", imsi, nil), code: bundle.ActivationCode{SMDP: "smdp.mvno.test", MatchingID: "missing"}, want: bundle.ErrInvalidMatchingID, address: "smdp.mvno.test", dials: true},
+		{name: "EID", order: downloadOrder(other, "8900101200000000002", imsi, nil), code: code(), want: bundle.ErrEIDMismatch, address: "smdp.mvno.test", dials: true},
+		{name: "no profile", order: smdp.Order{MatchingID: "match-1", BoundEID: other}, code: code(), want: bundle.ErrNoProfile, address: "smdp.mvno.test", dials: true},
+		{name: "unknown server", order: downloadOrder(eid, "8900101200000000002", imsi, nil), code: code(), want: bundle.ErrNoProfile, address: "other.mvno.test", dials: false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -109,13 +118,19 @@ func TestSMDPRejectionDoesNotInstall(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			lpa := bundle.NewPlatform(fresh, nil)
-			lpa.AddManager(tc.address, bundle.NewManager(tc.order))
+			lpa, server := attachAt(t, fresh, nil, tc.order, tc.address)
 			if _, err := lpa.Download(tc.code, true); !errors.Is(err, tc.want) {
 				t.Fatalf("download: %v", err)
 			}
 			if len(fresh.ICCIDs()) != 0 {
 				t.Fatalf("installed %v", fresh.ICCIDs())
+			}
+			wantSessions := 0
+			if tc.dials {
+				wantSessions = 1
+			}
+			if server.Sessions() != wantSessions {
+				t.Fatalf("sessions %d", server.Sessions())
 			}
 		})
 	}
@@ -129,13 +144,80 @@ func TestMissingOrPoweredOffCardAbortsDownload(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	lpa := platformFor(card, nil, bundle.NewManager(downloadOrder(eid, "8900101200000000002", imsi, nil)))
+	lpa, server := attachServer(t, card, nil, downloadOrder(eid, "8900101200000000002", imsi, nil))
 	lpa.SetOff(true)
 	if _, err := lpa.Download(code(), true); !errors.Is(err, bundle.ErrCardOff) {
 		t.Fatalf("off: %v", err)
 	}
 	if len(card.ICCIDs()) != 0 {
 		t.Fatal("profile was installed")
+	}
+	if server.Sessions() != 0 {
+		t.Fatalf("sessions %d", server.Sessions())
+	}
+}
+
+func TestBlankActivationCodeDoesNotContactTheSMDP(t *testing.T) {
+	card, err := bundle.NewEUICC(eid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lpa, server := attachServer(t, card, nil, downloadOrder(eid, "8900101200000000002", imsi, nil))
+	if _, err := lpa.Download(bundle.ActivationCode{}, true); !errors.Is(err, bundle.ErrActivationCode) {
+		t.Fatalf("download: %v", err)
+	}
+	if server.Sessions() != 0 {
+		t.Fatalf("sessions %d", server.Sessions())
+	}
+}
+
+func TestAnUnprovisionedCardIsRefusedByTheSMDP(t *testing.T) {
+	card, err := bundle.NewEUICC(eid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dep, err := smdp.Deploy("smdp.mvno.test", downloadOrder(eid, "8900101200000000002", imsi, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lpa := bundle.NewPlatform(card, nil)
+	lpa.AddSMDP("smdp.mvno.test", dep.Server())
+	if _, err := lpa.Download(code(), true); !errors.Is(err, smdp.ErrNoIdentity) {
+		t.Fatalf("download: %v", err)
+	}
+	if dep.Server().Sessions() != 1 {
+		t.Fatalf("sessions %d", dep.Server().Sessions())
+	}
+	if len(card.ICCIDs()) != 0 {
+		t.Fatal("profile was installed")
+	}
+}
+
+func TestProvisionRefusesACertificateForADifferentEID(t *testing.T) {
+	card, err := bundle.NewEUICC(eid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dep, err := smdp.Deploy("smdp.mvno.test", downloadOrder(eid, "8900101200000000002", imsi, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := dep.Identity(other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := card.Provision(id); err == nil {
+		t.Fatal("provisioned a certificate for a different EID")
+	}
+	good, err := dep.Identity(eid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := card.Provision(good); err != nil {
+		t.Fatal(err)
+	}
+	if err := card.Provision(good); err == nil {
+		t.Fatal("provisioned a second certificate")
 	}
 }
 
@@ -144,7 +226,7 @@ func TestTimeoutLeavesTheProfileOnTheCard(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	lpa := platformFor(card, nil, bundle.NewManager(downloadOrder(eid, "8900101200000000002", imsi, nil)))
+	lpa, _ := attachServer(t, card, nil, downloadOrder(eid, "8900101200000000002", imsi, nil))
 	lpa.SetSlow(true)
 	if _, err := lpa.Download(code(), true); !errors.Is(err, bundle.ErrTimeout) {
 		t.Fatalf("download: %v", err)
@@ -165,7 +247,7 @@ func TestDeleteRequiresTheProfilesAccessRule(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	lpa := platformFor(card, cert, bundle.NewManager(downloadOrder(eid, "8900101200000000002", imsi, [][]byte{cert})))
+	lpa, _ := attachServer(t, card, cert, downloadOrder(eid, "8900101200000000002", imsi, [][]byte{cert}))
 	out, err := lpa.Download(code(), false)
 	if err != nil {
 		t.Fatal(err)
@@ -173,8 +255,8 @@ func TestDeleteRequiresTheProfilesAccessRule(t *testing.T) {
 	if lpa.CanManage(out.ICCID) != true || lpa.HasPrivilege() {
 		t.Fatal("privilege follows the enabled profile, manageability follows the access rule")
 	}
-	other := bundle.NewPlatform(card, []byte{0xff})
-	if err := other.Delete(out.ICCID); !errors.Is(err, bundle.ErrCannotManage) {
+	otherPlatform := bundle.NewPlatform(card, []byte{0xff})
+	if err := otherPlatform.Delete(out.ICCID); !errors.Is(err, bundle.ErrCannotManage) {
 		t.Fatalf("delete: %v", err)
 	}
 	if _, ok := card.Profile(out.ICCID); !ok {
@@ -192,22 +274,41 @@ func code() bundle.ActivationCode {
 	return bundle.ActivationCode{SMDP: "smdp.mvno.test", MatchingID: "match-1"}
 }
 
-func platformFor(card *bundle.EUICC, cert []byte, manager *bundle.Manager) *bundle.Platform {
-	lpa := bundle.NewPlatform(card, cert)
-	lpa.AddManager("smdp.mvno.test", manager)
-	return lpa
+func attachServer(t *testing.T, card *bundle.EUICC, cert []byte, order smdp.Order) (*bundle.Platform, *smdp.Server) {
+	t.Helper()
+	return attachAt(t, card, cert, order, "smdp.mvno.test")
 }
 
-func downloadOrder(bound, profileICCID, profileIMSI string, access [][]byte) bundle.Order {
-	return bundle.Order{
+func attachAt(t *testing.T, card *bundle.EUICC, cert []byte, order smdp.Order, address string) (*bundle.Platform, *smdp.Server) {
+	t.Helper()
+	dep, err := smdp.Deploy("smdp.mvno.test", order)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := dep.Identity(card.EID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := card.Provision(id); err != nil {
+		t.Fatal(err)
+	}
+	lpa := bundle.NewPlatform(card, cert)
+	lpa.AddSMDP(address, dep.Server())
+	return lpa, dep.Server()
+}
+
+func downloadOrder(bound, profileICCID, profileIMSI string, access [][]byte) smdp.Order {
+	return smdp.Order{
 		MatchingID: "match-1",
-		Profile: bundle.Profile{
-			ICCID: profileICCID, IMSI: profileIMSI, BoundEID: bound,
-			Operator: bundle.Operator{MCCMNC: "00101", SPN: "MVNO"},
-			Class:    bundle.ClassShared,
-			Access:   access,
-		},
-		Credential: testCredential(),
+		ICCID:      profileICCID,
+		IMSI:       profileIMSI,
+		BoundEID:   bound,
+		MCCMNC:     "00101",
+		SPN:        "MVNO",
+		Class:      string(bundle.ClassShared),
+		Access:     access,
+		K:          bytes.Repeat([]byte{0x11}, 16),
+		OPc:        bytes.Repeat([]byte{0x22}, 16),
 	}
 }
 

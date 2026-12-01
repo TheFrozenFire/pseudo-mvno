@@ -6,6 +6,7 @@ import (
 	"sort"
 
 	"github.com/TheFrozenFire/pseudo-mvno/aka"
+	"github.com/TheFrozenFire/pseudo-mvno/smdp"
 )
 
 // ErrWrongCard means the profile was bound to a different eUICC.
@@ -51,6 +52,7 @@ type EUICC struct {
 	enabled      string
 	channels     map[int]Applet
 	holdChannels bool
+	rsp          *smdp.Card
 }
 
 // NewEUICC returns a card with no profiles. eid is the 32-digit eUICC identifier.

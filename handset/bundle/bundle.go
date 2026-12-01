@@ -11,8 +11,9 @@
 // Authentication keys stay inside the eUICC. Personalize installs them on a
 // profile. Authenticate is the USIM command the modem sends. A profile is
 // installed only when it was bound to this card's EID. A download is performed
-// by the platform, which talks to the SM-DP+ and writes the card. The carrier
-// app does not receive the profile package or the keys.
+// by the platform. The LPA authenticates the SM-DP+ certificate and the card's
+// EID before the profile is installed. The carrier app does not receive the
+// profile package or the keys.
 package bundle
 
 import (

@@ -8,6 +8,7 @@ import (
 	"github.com/TheFrozenFire/pseudo-mvno/aka"
 	"github.com/TheFrozenFire/pseudo-mvno/handset/app"
 	"github.com/TheFrozenFire/pseudo-mvno/handset/bundle"
+	"github.com/TheFrozenFire/pseudo-mvno/smdp"
 )
 
 func TestAppConfirmsAPrivilegedDownloadWithoutSeeingTheKey(t *testing.T) {
@@ -188,17 +189,30 @@ func readyCard(t *testing.T, cert []byte) (*bundle.EUICC, *bundle.Platform) {
 	if cert != nil {
 		access = [][]byte{cert}
 	}
-	lpa := bundle.NewPlatform(card, cert)
-	lpa.AddManager("smdp.mvno.test", bundle.NewManager(bundle.Order{
+	dep, err := smdp.Deploy("smdp.mvno.test", smdp.Order{
 		MatchingID: "match-1",
-		Profile: bundle.Profile{
-			ICCID: downloaded, IMSI: "001010000000002", BoundEID: eid,
-			Operator: bundle.Operator{MCCMNC: "00101", SPN: "MVNO"},
-			Class:    bundle.ClassShared,
-			Access:   access,
-		},
-		Credential: bundle.Credential{K: bytes.Repeat([]byte{0x11}, 16), OPc: bytes.Repeat([]byte{0x22}, 16)},
-	}))
+		ICCID:      downloaded,
+		IMSI:       "001010000000002",
+		BoundEID:   eid,
+		MCCMNC:     "00101",
+		SPN:        "MVNO",
+		Class:      string(bundle.ClassShared),
+		Access:     access,
+		K:          bytes.Repeat([]byte{0x11}, 16),
+		OPc:        bytes.Repeat([]byte{0x22}, 16),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := dep.Identity(eid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := card.Provision(id); err != nil {
+		t.Fatal(err)
+	}
+	lpa := bundle.NewPlatform(card, cert)
+	lpa.AddSMDP("smdp.mvno.test", dep.Server())
 	return card, lpa
 }
 
