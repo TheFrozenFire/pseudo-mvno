@@ -9,48 +9,66 @@ import (
 	"sync"
 
 	"github.com/TheFrozenFire/pseudo-mvno/gtp"
+	"github.com/TheFrozenFire/pseudo-mvno/nas"
 )
 
-// ErrNoUserPlane means OpenUserPlane has not completed for this handset.
+// ErrNoUserPlane means the handset has no confirmed tunnel for this access point.
 var ErrNoUserPlane = errors.New("user plane is not open")
 
+type planeKey struct {
+	imsi string
+	apn  string
+}
+
 type dataPlane struct {
-	conn   net.Conn
-	imsi   string
-	local  uint32
-	remote uint32
-	ue     net.IP
-	resp   chan gtp.Message
-	down   chan []byte
-	done   chan struct{}
+	conn      net.Conn
+	key       planeKey
+	local     uint32
+	remote    uint32
+	ue        net.IP
+	isDefault bool
+	confirmed bool
+	resp      chan gtp.Message
+	down      chan []byte
+	done      chan struct{}
 
 	mu  sync.Mutex
 	err error
 }
 
-// OpenUserPlane opens a GTP session for imsi on conn and returns the
-// address the gateway assigned. apn is the access point from the attach.
-func (t *Tower) OpenUserPlane(ctx context.Context, conn net.Conn, imsi, apn string) (net.IP, error) {
+// OpenUserPlane opens the GTP-U tunnel for a PDN connection the handset has
+// already requested. The returned NAS message is the activate default bearer
+// request, which the handset accepts with ConfirmBearer.
+func (t *Tower) OpenUserPlane(ctx context.Context, conn net.Conn, imsi, apn string) (net.IP, []byte, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if conn == nil {
-		return nil, errors.New("user plane connection is required")
+		return nil, nil, errors.New("user plane connection is required")
+	}
+	pdn, err := t.requested(imsi, apn)
+	if err != nil {
+		return nil, nil, err
+	}
+	key := planeKey{imsi: imsi, apn: apn}
+	d := &dataPlane{
+		conn:      conn,
+		key:       key,
+		local:     1,
+		isDefault: pdn.isDefault,
+		resp:      make(chan gtp.Message, 1),
+		down:      make(chan []byte, 8),
+		done:      make(chan struct{}),
 	}
 	t.mu.Lock()
-	if t.data != nil {
+	if t.data == nil {
+		t.data = map[planeKey]*dataPlane{}
+	}
+	if t.data[key] != nil {
 		t.mu.Unlock()
-		return nil, errors.New("user plane is already open")
+		return nil, nil, fmt.Errorf("user plane for %s is already open", apn)
 	}
-	d := &dataPlane{
-		conn:  conn,
-		imsi:  imsi,
-		local: 1,
-		resp:  make(chan gtp.Message, 1),
-		down:  make(chan []byte, 8),
-		done:  make(chan struct{}),
-	}
-	t.data = d
+	t.data[key] = d
 	t.mu.Unlock()
 
 	go d.read()
@@ -59,47 +77,97 @@ func (t *Tower) OpenUserPlane(ctx context.Context, conn net.Conn, imsi, apn stri
 		APN:  apn,
 		TEID: d.local,
 		Addr: net.IPv4(127, 0, 0, 1),
+		QoS: gtp.BearerQoS{
+			QCI:        pdn.qci,
+			Priority:   uint8(pdn.priority),
+			Preempt:    pdn.preempt,
+			Vulnerable: pdn.vulnerable,
+		},
+		UplinkKbps:   pdn.uplink / 1000,
+		DownlinkKbps: pdn.downlink / 1000,
 	}, 1)
 	if err != nil {
 		t.abortUserPlane(d, err)
-		return nil, err
+		return nil, nil, err
 	}
 	if err := gtp.Write(conn, req); err != nil {
 		t.abortUserPlane(d, err)
-		return nil, err
+		return nil, nil, err
 	}
 	var msg gtp.Message
 	select {
 	case msg = <-d.resp:
 	case <-d.done:
-		return nil, d.getErr()
+		return nil, nil, d.getErr()
 	case <-ctx.Done():
 		t.abortUserPlane(d, ctx.Err())
-		return nil, ctx.Err()
+		return nil, nil, ctx.Err()
 	}
 	answer, err := gtp.ParseSessionResponse(msg)
 	if err != nil {
 		t.abortUserPlane(d, err)
-		return nil, err
+		return nil, nil, err
 	}
 	if msg.TEID != d.local || msg.Seq != 1 {
 		err := errors.New("create session response does not match the request")
 		t.abortUserPlane(d, err)
-		return nil, err
+		return nil, nil, err
 	}
 	if answer.Cause != gtp.CauseAccepted {
 		err := fmt.Errorf("create session cause %d", answer.Cause)
 		t.abortUserPlane(d, err)
-		return nil, err
+		return nil, nil, err
 	}
 	d.remote = answer.TEID
 	d.ue = append(net.IP(nil), answer.UE...)
-	return append(net.IP(nil), d.ue...), nil
+	activate, err := nas.ActivateDefaultBearerRequest(pdn.ebi, pdn.pti, pdn.qci, apn, d.ue)
+	if err != nil {
+		t.abortUserPlane(d, err)
+		return nil, nil, err
+	}
+	return append(net.IP(nil), d.ue...), activate, nil
+}
+
+// ConfirmBearer records the handset's acceptance of the default bearer.
+func (t *Tower) ConfirmBearer(imsi, apn string, pdu []byte) error {
+	id, pti, err := nas.ParseActivateDefaultBearerAccept(pdu)
+	if err != nil {
+		return err
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	sec, ok := t.sec[imsi]
+	if !ok {
+		return errors.New("handset is not attached")
+	}
+	pdn, ok := sec.pdn[apn]
+	if !ok || pdn.ebi != id || pdn.pti != pti {
+		return errors.New("bearer accept does not match the request")
+	}
+	d := t.data[planeKey{imsi: imsi, apn: apn}]
+	if d == nil {
+		return ErrNoUserPlane
+	}
+	d.confirmed = true
+	return nil
+}
+
+// CloseSession tears down one GTP-U tunnel.
+func (t *Tower) CloseSession(imsi, apn string) {
+	t.mu.Lock()
+	d := t.data[planeKey{imsi: imsi, apn: apn}]
+	t.mu.Unlock()
+	if d == nil {
+		return
+	}
+	t.abortUserPlane(d, io.EOF)
 }
 
 // SendUser encapsulates payload from the handset to dst.
+// A destination on an access point's own network uses that tunnel. Any other
+// destination uses the default access point.
 func (t *Tower) SendUser(imsi string, dst net.IP, payload []byte) error {
-	d := t.userPlane(imsi)
+	d := t.route(imsi, dst)
 	if d == nil {
 		return ErrNoUserPlane
 	}
@@ -110,9 +178,9 @@ func (t *Tower) SendUser(imsi string, dst net.IP, payload []byte) error {
 	return gtp.Write(d.conn, gtp.TPDU(d.remote, packet))
 }
 
-// ReceiveUser returns the next downlink payload for imsi.
-func (t *Tower) ReceiveUser(ctx context.Context, imsi string) ([]byte, error) {
-	d := t.userPlane(imsi)
+// ReceiveUser returns the next downlink payload for imsi on apn.
+func (t *Tower) ReceiveUser(ctx context.Context, imsi, apn string) ([]byte, error) {
+	d := t.confirmed(imsi, apn)
 	if d == nil {
 		return nil, ErrNoUserPlane
 	}
@@ -127,13 +195,58 @@ func (t *Tower) ReceiveUser(ctx context.Context, imsi string) ([]byte, error) {
 	}
 }
 
-func (t *Tower) userPlane(imsi string) *dataPlane {
+func (t *Tower) requested(imsi, apn string) (acceptedPDN, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.data == nil || t.data.imsi != imsi {
+	sec, ok := t.sec[imsi]
+	if !ok {
+		return acceptedPDN{}, errors.New("handset is not attached")
+	}
+	pdn, ok := sec.pdn[apn]
+	if !ok {
+		return acceptedPDN{}, fmt.Errorf("access point %s was not requested", apn)
+	}
+	if pdn.priority > 15 {
+		return acceptedPDN{}, fmt.Errorf("access point %s priority %d", apn, pdn.priority)
+	}
+	return pdn, nil
+}
+
+func (t *Tower) route(imsi string, dst net.IP) *dataPlane {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	var fallback *dataPlane
+	for key, d := range t.data {
+		if key.imsi != imsi || !d.confirmed || d.ue == nil {
+			continue
+		}
+		if sameNetwork(d.ue, dst) {
+			return d
+		}
+		if d.isDefault {
+			fallback = d
+		}
+	}
+	return fallback
+}
+
+func (t *Tower) confirmed(imsi, apn string) *dataPlane {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	d := t.data[planeKey{imsi: imsi, apn: apn}]
+	if d == nil || !d.confirmed {
 		return nil
 	}
-	return t.data
+	return d
+}
+
+func sameNetwork(ue, dst net.IP) bool {
+	u := ue.To4()
+	d := dst.To4()
+	if u == nil || d == nil {
+		return false
+	}
+	return u[0] == d[0] && u[1] == d[1] && u[2] == d[2]
 }
 
 func (t *Tower) abortUserPlane(d *dataPlane, err error) {
@@ -141,8 +254,8 @@ func (t *Tower) abortUserPlane(d *dataPlane, err error) {
 	_ = d.conn.Close()
 	<-d.done
 	t.mu.Lock()
-	if t.data == d {
-		t.data = nil
+	if t.data[d.key] == d {
+		delete(t.data, d.key)
 	}
 	t.mu.Unlock()
 }

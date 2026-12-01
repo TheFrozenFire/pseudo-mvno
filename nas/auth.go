@@ -1,7 +1,8 @@
-// Package nas is the EPS mobility management the handset exchanges with the tower.
+// Package nas is the NAS the handset exchanges with the tower.
 //
-// The messages here are the plain authentication messages of 3GPP TS 24.301.
-// The security header is the plain-NAS header: the tower has no NAS security context yet.
+// Authentication messages are plain EPS mobility management from 3GPP TS 24.301.
+// The security header is the plain-NAS header: the tower has no NAS security
+// context yet. PDN connectivity messages are plain EPS session management.
 package nas
 
 import (

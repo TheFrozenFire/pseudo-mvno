@@ -23,10 +23,13 @@ func TestIMSIIsTBCD(t *testing.T) {
 
 func TestSessionRoundTrip(t *testing.T) {
 	req := SessionRequest{
-		IMSI: "001010000000001",
-		APN:  "internet",
-		TEID: 1,
-		Addr: net.IPv4(127, 0, 0, 1),
+		IMSI:         "001010000000001",
+		APN:          "internet",
+		TEID:         1,
+		Addr:         net.IPv4(127, 0, 0, 1),
+		QoS:          BearerQoS{QCI: 9, Priority: 9, Vulnerable: true},
+		UplinkKbps:   50_000,
+		DownlinkKbps: 150_000,
 	}
 	msg, err := SessionRequestMessage(req, 1)
 	if err != nil {
@@ -42,6 +45,9 @@ func TestSessionRoundTrip(t *testing.T) {
 	}
 	if got.IMSI != req.IMSI || got.APN != req.APN || got.TEID != req.TEID || !got.Addr.Equal(req.Addr) {
 		t.Fatalf("request = %+v", got)
+	}
+	if got.QoS != req.QoS || got.UplinkKbps != req.UplinkKbps || got.DownlinkKbps != req.DownlinkKbps {
+		t.Fatalf("qos = %+v uplink %d downlink %d", got.QoS, got.UplinkKbps, got.DownlinkKbps)
 	}
 
 	answer := SessionResponse{

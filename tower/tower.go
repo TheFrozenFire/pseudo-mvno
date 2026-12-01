@@ -59,6 +59,8 @@ type Result struct {
 type epsSecurity struct {
 	kasme  []byte
 	msisdn string
+	points []AccessPoint
+	pdn    map[string]acceptedPDN
 }
 
 // Tower is one visited MME. It speaks Diameter to the home service.
@@ -73,7 +75,7 @@ type Tower struct {
 	waiters map[string]chan *diam.Message
 	plmn    []byte
 	sec     map[string]epsSecurity
-	data    *dataPlane
+	data    map[planeKey]*dataPlane
 }
 
 // Connect completes the capabilities exchange on conn. conn is the side of the link
@@ -134,23 +136,24 @@ func (t *Tower) Connect(conn net.Conn) error {
 	t.conn = c
 	t.waiters = make(map[string]chan *diam.Message)
 	t.sec = make(map[string]epsSecurity)
+	t.data = make(map[planeKey]*dataPlane)
 	t.plmn = append([]byte(nil), t.VisitedPLMN...)
 	t.mu.Unlock()
 	return nil
 }
 
-// Close closes the Diameter connection and the user-plane session.
+// Close closes the Diameter connection and the user-plane sessions.
 func (t *Tower) Close() {
 	t.mu.Lock()
 	c := t.conn
 	t.conn = nil
-	d := t.data
+	planes := t.data
 	t.data = nil
 	t.mu.Unlock()
 	if c != nil {
 		c.Close()
 	}
-	if d != nil {
+	for _, d := range planes {
 		_ = d.conn.Close()
 	}
 }
@@ -241,12 +244,17 @@ func (t *Tower) Attach(ctx context.Context, ue UE) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
-	msisdn, err := msisdnFromULA(ulaMsg)
+	msisdn, points, err := subscriptionFromULA(ulaMsg)
 	if err != nil {
 		return Result{}, err
 	}
 	t.mu.Lock()
-	t.sec[imsi] = epsSecurity{kasme: append([]byte(nil), kasme...), msisdn: msisdn}
+	t.sec[imsi] = epsSecurity{
+		kasme:  append([]byte(nil), kasme...),
+		msisdn: msisdn,
+		points: points,
+		pdn:    map[string]acceptedPDN{},
+	}
 	t.mu.Unlock()
 	return Result{MSISDN: msisdn}, nil
 }
@@ -260,6 +268,17 @@ func (t *Tower) KASME(imsi string) ([]byte, bool) {
 		return nil, false
 	}
 	return append([]byte(nil), sec.kasme...), true
+}
+
+// Subscription returns the access points the home service sent for imsi.
+func (t *Tower) Subscription(imsi string) ([]AccessPoint, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	sec, ok := t.sec[imsi]
+	if !ok || len(sec.points) == 0 {
+		return nil, false
+	}
+	return append([]AccessPoint(nil), sec.points...), true
 }
 
 // MSISDN returns the directory number the home service sent for imsi.
@@ -428,29 +447,6 @@ func vectorFromAIA(m *diam.Message) (vector, error) {
 		AUTN:  append([]byte(nil), v.AUTN...),
 		KASME: append([]byte(nil), v.KASME...),
 	}, nil
-}
-
-type subscriptionData struct {
-	MSISDN datatype.OctetString `avp:"MSISDN"`
-}
-
-type ula struct {
-	ResultCode uint32           `avp:"Result-Code"`
-	Data       subscriptionData `avp:"Subscription-Data"`
-}
-
-func msisdnFromULA(m *diam.Message) (string, error) {
-	var ans ula
-	if err := m.Unmarshal(&ans); err != nil {
-		return "", err
-	}
-	if err := checkResult(ans.ResultCode); err != nil {
-		return "", err
-	}
-	if len(ans.Data.MSISDN) == 0 {
-		return "", errors.New("update location answer has no MSISDN")
-	}
-	return string(ans.Data.MSISDN), nil
 }
 
 func checkResult(code uint32) error {

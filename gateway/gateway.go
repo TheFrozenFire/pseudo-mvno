@@ -1,62 +1,111 @@
-// Package gateway is the home packet gateway. A tower opens a GTP session
-// on a link, and subscriber packets travel that session in both directions.
+// Package gateway is the home packet gateway. A tower opens one GTP session
+// per PDN connection. Subscriber packets for that connection travel its
+// GTP-U tunnel in both directions.
 package gateway
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"sync"
 
 	"github.com/TheFrozenFire/pseudo-mvno/gtp"
 )
 
-// ErrNoSession means the gateway has not accepted a session for this IMSI.
+// ErrNoSession means the gateway has not accepted a session for this handset.
 var ErrNoSession = errors.New("gateway has no session")
 
 // Packet is one subscriber datagram taken out of a G-PDU.
 type Packet struct {
 	IMSI    string
+	APN     string
 	Src     net.IP
 	Dst     net.IP
 	Payload []byte
 }
 
-// Gateway assigns an IPv4 address and terminates the user-plane tunnel.
+// Tunnel is one accepted PDN connection.
+type Tunnel struct {
+	IMSI         string
+	APN          string
+	UE           net.IP
+	Gateway      net.IP
+	QCI          uint8
+	Priority     uint8
+	Preempt      bool
+	Vulnerable   bool
+	UplinkKbps   uint32
+	DownlinkKbps uint32
+}
+
+// Gateway assigns an IPv4 address on the network behind each access point
+// and terminates that access point's GTP-U tunnel.
 type Gateway struct {
-	local   net.IP
-	conn    net.Conn
-	session *session
-	packets chan Packet
-	done    chan struct{}
+	mu       sync.Mutex
+	sessions map[string]*session
+	teid     uint32
+	packets  chan Packet
 }
 
 type session struct {
 	imsi   string
+	apn    string
 	ue     net.IP
+	local  net.IP
 	remote uint32
-	local  uint32
+	own    uint32
+	conn   net.Conn
+	qos    gtp.BearerQoS
+	ul     uint32
+	dl     uint32
 }
 
-// New returns a gateway whose own address is 10.8.0.1. The first handset
-// receives 10.8.0.2.
+type network struct {
+	gateway net.IP
+	ue      net.IP
+}
+
+// The two home networks are separate. Internet traffic and IMS traffic do
+// not share an address or a tunnel.
+var networks = map[string]network{
+	"internet": {gateway: net.IPv4(10, 8, 0, 1).To4(), ue: net.IPv4(10, 8, 0, 2).To4()},
+	"ims":      {gateway: net.IPv4(10, 8, 1, 1).To4(), ue: net.IPv4(10, 8, 1, 2).To4()},
+}
+
+// New returns a gateway that serves the internet and ims access points.
 func New() *Gateway {
 	return &Gateway{
-		local:   net.IPv4(10, 8, 0, 1).To4(),
-		packets: make(chan Packet, 8),
-		done:    make(chan struct{}),
+		sessions: map[string]*session{},
+		packets:  make(chan Packet, 8),
 	}
 }
 
-// Addr is the gateway address on the user-plane network.
-func (g *Gateway) Addr() net.IP { return append(net.IP(nil), g.local...) }
+// Addr is the gateway address on the internet access point.
+func (g *Gateway) Addr() net.IP { return append(net.IP(nil), networks["internet"].gateway...) }
 
-// Serve accepts one session on conn and then delivers uplink packets to Next.
-// A closed connection returns nil.
+// Tunnel returns the PDN connection opened for apn.
+func (g *Gateway) Tunnel(apn string) (Tunnel, bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	s, ok := g.sessions[apn]
+	if !ok {
+		return Tunnel{}, false
+	}
+	return Tunnel{
+		IMSI: s.imsi, APN: s.apn,
+		UE: append(net.IP(nil), s.ue...), Gateway: append(net.IP(nil), s.local...),
+		QCI: s.qos.QCI, Priority: s.qos.Priority, Preempt: s.qos.Preempt, Vulnerable: s.qos.Vulnerable,
+		UplinkKbps: s.ul, DownlinkKbps: s.dl,
+	}, true
+}
+
+// Serve accepts one PDN connection on conn and then delivers its uplink
+// packets to Next. A closed connection returns nil. One gateway serves one
+// connection per access point.
 func (g *Gateway) Serve(conn net.Conn) error {
-	defer close(g.done)
-	g.conn = conn
 	msg, err := gtp.Read(conn)
 	if err != nil {
 		return clean(err)
@@ -65,73 +114,123 @@ func (g *Gateway) Serve(conn net.Conn) error {
 	if err != nil {
 		return err
 	}
-	s := &session{
-		imsi:   req.IMSI,
-		ue:     net.IPv4(10, 8, 0, 2).To4(),
-		remote: req.TEID,
-		local:  1,
+	s, cause, err := g.accept(req)
+	if err != nil {
+		return err
 	}
+	if cause != gtp.CauseAccepted {
+		reject := gtp.Message{
+			Version: 2,
+			Type:    gtp.CreateSessionResponse,
+			TEID:    req.TEID,
+			Seq:     msg.Seq,
+			Payload: causeIE(cause),
+		}
+		if werr := gtp.Write(conn, reject); werr != nil {
+			return werr
+		}
+		return nil
+	}
+	s.conn = conn
 	answer := gtp.SessionResponse{
 		Cause: gtp.CauseAccepted,
-		TEID:  s.local,
-		Addr:  g.local,
+		TEID:  s.own,
+		Addr:  s.local,
 		UE:    s.ue,
 	}
 	out, err := gtp.SessionResponseMessage(answer, s.remote, msg.Seq)
 	if err != nil {
+		g.drop(s)
 		return err
 	}
 	if err := gtp.Write(conn, out); err != nil {
+		g.drop(s)
 		return err
 	}
-	g.session = s
 	for {
 		msg, err := gtp.Read(conn)
 		if err != nil {
+			g.drop(s)
 			return clean(err)
 		}
-		if msg.Version != 1 || msg.Type != gtp.GPDU || msg.TEID != s.local {
+		if msg.Version != 1 || msg.Type != gtp.GPDU || msg.TEID != s.own {
+			g.drop(s)
 			return fmt.Errorf("gateway: unexpected uplink teid %d type %d", msg.TEID, msg.Type)
 		}
 		src, dst, payload, err := gtp.ParseIPv4(msg.Payload)
 		if err != nil {
+			g.drop(s)
 			return err
 		}
-		g.packets <- Packet{IMSI: s.imsi, Src: src, Dst: dst, Payload: payload}
+		g.packets <- Packet{IMSI: s.imsi, APN: s.apn, Src: src, Dst: dst, Payload: payload}
 	}
 }
 
-// Next returns the next uplink packet.
+func (g *Gateway) accept(req gtp.SessionRequest) (*session, uint8, error) {
+	netw, known := networks[req.APN]
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if !known {
+		return nil, gtp.CauseUnknownAPN, nil
+	}
+	if _, exists := g.sessions[req.APN]; exists {
+		return nil, gtp.CauseNoResources, nil
+	}
+	g.teid++
+	s := &session{
+		imsi:   req.IMSI,
+		apn:    req.APN,
+		ue:     append(net.IP(nil), netw.ue...),
+		local:  append(net.IP(nil), netw.gateway...),
+		remote: req.TEID,
+		own:    g.teid,
+		qos:    req.QoS,
+		ul:     req.UplinkKbps,
+		dl:     req.DownlinkKbps,
+	}
+	g.sessions[req.APN] = s
+	return s, gtp.CauseAccepted, nil
+}
+
+func (g *Gateway) drop(s *session) {
+	g.mu.Lock()
+	if g.sessions[s.apn] == s {
+		delete(g.sessions, s.apn)
+	}
+	g.mu.Unlock()
+}
+
+// Next returns the next uplink packet from any open tunnel.
 func (g *Gateway) Next(ctx context.Context) (Packet, error) {
 	select {
-	case p, ok := <-g.packets:
-		if !ok {
-			return Packet{}, io.EOF
-		}
+	case p := <-g.packets:
 		return p, nil
-	case <-g.done:
-		select {
-		case p := <-g.packets:
-			return p, nil
-		default:
-			return Packet{}, io.EOF
-		}
 	case <-ctx.Done():
 		return Packet{}, ctx.Err()
 	}
 }
 
-// Send encapsulates payload as a downlink datagram to the session's handset.
-func (g *Gateway) Send(imsi string, payload []byte) error {
-	s := g.session
-	if s == nil || s.imsi != imsi || g.conn == nil {
+// Send encapsulates payload as a downlink datagram on the apn tunnel.
+func (g *Gateway) Send(imsi, apn string, payload []byte) error {
+	g.mu.Lock()
+	s := g.sessions[apn]
+	g.mu.Unlock()
+	if s == nil || s.imsi != imsi || s.conn == nil {
 		return ErrNoSession
 	}
-	packet, err := gtp.IPv4(g.local, s.ue, payload)
+	packet, err := gtp.IPv4(s.local, s.ue, payload)
 	if err != nil {
 		return err
 	}
-	return gtp.Write(g.conn, gtp.TPDU(s.remote, packet))
+	return gtp.Write(s.conn, gtp.TPDU(s.remote, packet))
+}
+
+func causeIE(cause uint8) []byte {
+	b := make([]byte, 6)
+	b[0] = 2
+	binary.BigEndian.PutUint16(b[1:3], 2)
+	b[4] = cause
+	return b
 }
 
 func clean(err error) error {

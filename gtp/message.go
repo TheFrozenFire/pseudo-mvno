@@ -1,9 +1,11 @@
-// Package gtp is the tunnel between a tower and the home gateway.
+// Package gtp is one PDN connection between a tower and the home gateway.
 //
-// A session opens with a GTPv2-C Create Session message carrying the IMSI,
-// the APN, and the tower's user-plane TEID. The gateway answers with its
-// TEID and the IPv4 address it assigned. Subscriber packets are GTPv1-U
-// G-PDUs whose payload is one IPv4 datagram. Each message is one write.
+// The connection opens with a GTPv2-C Create Session message carrying the
+// IMSI, the access point, the bearer QoS, the aggregate bitrate, and the
+// tower's user-plane TEID. The gateway answers with its TEID and the IPv4
+// address it assigned. Those two TEIDs label the GTP-U tunnel. Subscriber
+// packets are GTPv1-U G-PDUs whose payload is one IPv4 datagram. Each
+// message is one write.
 package gtp
 
 import (
@@ -28,12 +30,18 @@ const (
 
 	// CauseAccepted is the GTPv2-C cause "request accepted".
 	CauseAccepted = 16
+	// CauseNoResources is "no resources available".
+	CauseNoResources = 73
+	// CauseUnknownAPN is "missing or unknown APN".
+	CauseUnknownAPN = 78
 
-	ieIMSI  = 1
-	ieCause = 2
-	ieAPN   = 71
-	iePAA   = 79
-	ieFTEID = 87
+	ieIMSI      = 1
+	ieCause     = 2
+	ieAPN       = 71
+	ieAMBR      = 72
+	iePAA       = 79
+	ieBearerQoS = 80
+	ieFTEID     = 87
 
 	// SGWUser and PGWUser are the S5/S8 user-plane interface types.
 	SGWUser = 4
@@ -143,12 +151,25 @@ func (m Message) Marshal() ([]byte, error) {
 	}
 }
 
-// SessionRequest is the tower's request to open a user-plane session.
+// BearerQoS is the default bearer's class and its allocation-retention priority.
+// Preempt and Vulnerable follow the GTPv2-C encoding: true means that flag is enabled.
+type BearerQoS struct {
+	QCI        uint8
+	Priority   uint8
+	Preempt    bool
+	Vulnerable bool
+}
+
+// SessionRequest is the tower's request to open one PDN connection.
+// UplinkKbps and DownlinkKbps are the APN aggregate bit rates.
 type SessionRequest struct {
-	IMSI string
-	APN  string
-	TEID uint32
-	Addr net.IP
+	IMSI         string
+	APN          string
+	TEID         uint32
+	Addr         net.IP
+	QoS          BearerQoS
+	UplinkKbps   uint32
+	DownlinkKbps uint32
 }
 
 // SessionResponse is the gateway's answer. UE is the address the handset uses.
@@ -172,9 +193,15 @@ func SessionRequestMessage(r SessionRequest, seq uint32) (Message, error) {
 	if addr == nil {
 		return Message{}, errors.New("gtp: session address must be IPv4")
 	}
+	qos, err := encodeBearerQoS(r.QoS)
+	if err != nil {
+		return Message{}, err
+	}
 	var body []byte
 	body = appendIE(body, ieIMSI, encodeIMSI(r.IMSI))
 	body = appendIE(body, ieAPN, apn)
+	body = appendIE(body, ieAMBR, encodeAMBR(r.UplinkKbps, r.DownlinkKbps))
+	body = appendIE(body, ieBearerQoS, qos)
 	body = appendIE(body, ieFTEID, encodeFTEID(SGWUser, r.TEID, addr))
 	return Message{Version: 2, Type: CreateSessionRequest, Seq: seq, Payload: body}, nil
 }
@@ -196,6 +223,14 @@ func ParseSessionRequest(m Message) (SessionRequest, error) {
 	if err != nil {
 		return SessionRequest{}, err
 	}
+	qos, err := decodeBearerQoS(ies[ieBearerQoS])
+	if err != nil {
+		return SessionRequest{}, err
+	}
+	ul, dl, err := decodeAMBR(ies[ieAMBR])
+	if err != nil {
+		return SessionRequest{}, err
+	}
 	iface, teid, addr, err := decodeFTEID(ies[ieFTEID])
 	if err != nil {
 		return SessionRequest{}, err
@@ -203,7 +238,10 @@ func ParseSessionRequest(m Message) (SessionRequest, error) {
 	if iface != SGWUser {
 		return SessionRequest{}, fmt.Errorf("gtp: F-TEID interface %d", iface)
 	}
-	return SessionRequest{IMSI: imsi, APN: apn, TEID: teid, Addr: addr}, nil
+	return SessionRequest{
+		IMSI: imsi, APN: apn, TEID: teid, Addr: addr,
+		QoS: qos, UplinkKbps: ul, DownlinkKbps: dl,
+	}, nil
 }
 
 // SessionResponseMessage encodes a Create Session Response addressed to teid.
@@ -232,6 +270,9 @@ func ParseSessionResponse(m Message) (SessionResponse, error) {
 	cause := ies[ieCause]
 	if len(cause) < 1 {
 		return SessionResponse{}, errors.New("gtp: response has no cause")
+	}
+	if cause[0] != CauseAccepted {
+		return SessionResponse{Cause: cause[0]}, nil
 	}
 	iface, teid, addr, err := decodeFTEID(ies[ieFTEID])
 	if err != nil {
@@ -400,6 +441,52 @@ func decodeAPN(b []byte) (string, error) {
 		b = b[n:]
 	}
 	return strings.Join(labels, "."), nil
+}
+
+func encodeBearerQoS(q BearerQoS) ([]byte, error) {
+	if q.QCI == 0 || q.Priority < 1 || q.Priority > 15 {
+		return nil, errors.New("gtp: bearer QoS")
+	}
+	b := make([]byte, 22)
+	b[0] = (q.Priority & 0x0f) << 2
+	if !q.Preempt {
+		b[0] |= 0x40
+	}
+	if !q.Vulnerable {
+		b[0] |= 0x01
+	}
+	b[1] = q.QCI
+	return b, nil
+}
+
+func decodeBearerQoS(b []byte) (BearerQoS, error) {
+	if len(b) != 22 || b[1] == 0 {
+		return BearerQoS{}, errors.New("gtp: bearer QoS")
+	}
+	priority := (b[0] >> 2) & 0x0f
+	if priority < 1 || priority > 15 {
+		return BearerQoS{}, errors.New("gtp: bearer QoS")
+	}
+	return BearerQoS{
+		QCI:        b[1],
+		Priority:   priority,
+		Preempt:    b[0]&0x40 == 0,
+		Vulnerable: b[0]&0x01 == 0,
+	}, nil
+}
+
+func encodeAMBR(uplink, downlink uint32) []byte {
+	b := make([]byte, 8)
+	binary.BigEndian.PutUint32(b[0:4], uplink)
+	binary.BigEndian.PutUint32(b[4:8], downlink)
+	return b
+}
+
+func decodeAMBR(b []byte) (uplink, downlink uint32, err error) {
+	if len(b) != 8 {
+		return 0, 0, errors.New("gtp: APN-AMBR")
+	}
+	return binary.BigEndian.Uint32(b[0:4]), binary.BigEndian.Uint32(b[4:8]), nil
 }
 
 func encodeFTEID(iface uint8, teid uint32, addr net.IP) []byte {

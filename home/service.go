@@ -18,8 +18,6 @@ const (
 
 	authSessionNoState = 1
 	serviceGranted     = 0
-	allAPNsIncluded    = 0
-	pdnIPv4            = 0
 	ulaSeparationBit   = 1
 )
 
@@ -182,25 +180,7 @@ func (s *Service) handleULR(c diam.Conn, m *diam.Message) {
 	}
 	s.writeAnswer(c, m, diam.Success, req.SessionID, func(a *diam.Message) {
 		a.NewAVP(avp.ULAFlags, avp.Mbit, vendor3GPP, datatype.Unsigned32(ulaSeparationBit))
-		a.NewAVP(avp.SubscriptionData, avp.Mbit, vendor3GPP, &diam.GroupedAVP{
-			AVP: []*diam.AVP{
-				diam.NewAVP(avp.MSISDN, avp.Mbit, vendor3GPP, datatype.OctetString(msisdn)),
-				diam.NewAVP(avp.SubscriberStatus, avp.Mbit, vendor3GPP, datatype.Enumerated(serviceGranted)),
-				diam.NewAVP(avp.APNConfigurationProfile, avp.Mbit, vendor3GPP, &diam.GroupedAVP{
-					AVP: []*diam.AVP{
-						diam.NewAVP(avp.ContextIdentifier, avp.Mbit, vendor3GPP, datatype.Unsigned32(1)),
-						diam.NewAVP(avp.AllAPNConfigurationsIncludedIndicator, avp.Mbit, vendor3GPP, datatype.Enumerated(allAPNsIncluded)),
-						diam.NewAVP(avp.APNConfiguration, avp.Mbit, vendor3GPP, &diam.GroupedAVP{
-							AVP: []*diam.AVP{
-								diam.NewAVP(avp.ContextIdentifier, avp.Mbit, vendor3GPP, datatype.Unsigned32(1)),
-								diam.NewAVP(avp.PDNType, avp.Mbit, vendor3GPP, datatype.Enumerated(pdnIPv4)),
-								diam.NewAVP(avp.ServiceSelection, avp.Mbit, vendor3GPP, datatype.UTF8String("internet")),
-							},
-						}),
-					},
-				}),
-			},
-		})
+		a.AddAVP(subscriptionData(msisdn))
 	})
 }
 

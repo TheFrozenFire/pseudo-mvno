@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/TheFrozenFire/pseudo-mvno/gateway"
+	"github.com/TheFrozenFire/pseudo-mvno/handset"
 	"github.com/TheFrozenFire/pseudo-mvno/link"
 )
 
@@ -28,7 +29,7 @@ func TestHandsetTrafficCrossesTheGateway(t *testing.T) {
 			if err := phone.Attach(ctx, p.tower); err != nil {
 				t.Fatalf("Attach: %v", err)
 			}
-			gw, _ := openUserPlane(t, p, ctx, tc.params)
+			gw, _ := openUserPlane(t, p, phone, ctx, tc.params)
 			h := phone
 			if err := h.Send(ctx, p.tower, gwAddr, []byte("hello")); err != nil {
 				t.Fatalf("Send: %v", err)
@@ -40,10 +41,10 @@ func TestHandsetTrafficCrossesTheGateway(t *testing.T) {
 			if got.IMSI != imsi || string(got.Payload) != "hello" || !got.Src.Equal(ue) || !got.Dst.Equal(gwAddr) {
 				t.Fatalf("uplink = %+v", got)
 			}
-			if err := gw.Send(imsi, []byte("ok")); err != nil {
+			if err := gw.Send(imsi, "internet", []byte("ok")); err != nil {
 				t.Fatalf("gateway Send: %v", err)
 			}
-			payload, err := h.Receive(ctx, p.tower)
+			payload, err := h.Receive(ctx, p.tower, "internet")
 			if err != nil {
 				t.Fatalf("Receive: %v", err)
 			}
@@ -62,7 +63,7 @@ func TestDroppedUserPlaneSegmentDoesNotArrive(t *testing.T) {
 	if err := h.Attach(ctx, p.tower); err != nil {
 		t.Fatalf("Attach: %v", err)
 	}
-	gw, _ := openUserPlane(t, p, ctx, link.Params{Disposition: func(seq int) link.Disposition {
+	gw, _ := openUserPlane(t, p, h, ctx, link.Params{Disposition: func(seq int) link.Disposition {
 		if seq == 1 {
 			return link.Disposition{Drop: true}
 		}
@@ -84,7 +85,7 @@ func TestDroppedUserPlaneSegmentDoesNotArrive(t *testing.T) {
 	}
 }
 
-func openUserPlane(t *testing.T, p peers, ctx context.Context, params link.Params) (*gateway.Gateway, net.IP) {
+func openUserPlane(t *testing.T, p peers, phone *handset.Handset, ctx context.Context, params link.Params) (*gateway.Gateway, net.IP) {
 	t.Helper()
 	gwConn, towerConn := link.Pipe(params)
 	gw := gateway.New()
@@ -99,9 +100,9 @@ func openUserPlane(t *testing.T, p peers, ctx context.Context, params link.Param
 			t.Errorf("gateway: %v", err)
 		}
 	})
-	ue, err := p.tower.OpenUserPlane(ctx, towerConn, imsi, "internet")
+	ue, err := phone.Session(ctx, p.tower, "internet", towerConn)
 	if err != nil {
-		t.Fatalf("OpenUserPlane: %v", err)
+		t.Fatalf("Session: %v", err)
 	}
 	if !ue.Equal(net.IPv4(10, 8, 0, 2)) {
 		t.Fatalf("UE address = %s", ue)

@@ -44,6 +44,7 @@ func testBundle(t *testing.T) bundle.Bundle {
 	b, err := bundle.New(
 		bundle.Match{MCCMNC: "00101", SPN: "MVNO"},
 		apn,
+		"ims",
 		"ims.mvno.test",
 		"entitlement.mvno.test",
 		"smdp.mvno.test",
@@ -61,7 +62,7 @@ func TestEnabledProfileSuppliesTheIMSIAndTheBundleSuppliesTheAPN(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Settings: %v", err)
 	}
-	if got.IMSI != imsi || got.ICCID != iccid || got.APN != apn {
+	if got.IMSI != imsi || got.ICCID != iccid || got.APN != apn || got.IMSAPN != "ims" {
 		t.Fatalf("settings = %+v", got)
 	}
 	if got.EntitlementServer != "entitlement.mvno.test" || got.IMS != "ims.mvno.test" {
@@ -74,6 +75,7 @@ func TestBundleDoesNotApplyToAnotherOperator(t *testing.T) {
 	otherOp, err := bundle.New(
 		bundle.Match{MCCMNC: "00102"},
 		apn,
+		"",
 		"",
 		"entitlement.other.test",
 		"",
@@ -148,6 +150,7 @@ func TestGIDMustMatchWhenTheBundleNamesOne(t *testing.T) {
 		bundle.Match{MCCMNC: "00101", GID1: []byte{0x01}},
 		apn,
 		"",
+		"",
 		"entitlement.mvno.test",
 		"",
 		"",
@@ -174,7 +177,7 @@ func TestDeletingTheEnabledProfileLeavesNoIMSI(t *testing.T) {
 
 func TestBundleWithoutAnSMDPRefusesADownloadRequest(t *testing.T) {
 	card := cardWithEnabledProfile(t)
-	configOnly, err := bundle.New(bundle.Match{MCCMNC: "00101"}, apn, "", "entitlement.mvno.test", "", "")
+	configOnly, err := bundle.New(bundle.Match{MCCMNC: "00101"}, apn, "", "", "entitlement.mvno.test", "", "")
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}

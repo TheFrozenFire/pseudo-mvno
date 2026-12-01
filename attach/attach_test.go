@@ -59,7 +59,24 @@ func testHandset(t *testing.T, cred bundle.Credential) *handset.Handset {
 	if err := card.Enable(iccid); err != nil {
 		t.Fatal(err)
 	}
-	return &handset.Handset{Card: card}
+	return &handset.Handset{Card: card, Bundle: testBundle(t)}
+}
+
+func testBundle(t *testing.T) bundle.Bundle {
+	t.Helper()
+	b, err := bundle.New(
+		bundle.Match{MCCMNC: "00101", SPN: "MVNO"},
+		"internet",
+		"ims",
+		"ims.mvno.test",
+		"entitlement.mvno.test",
+		"",
+		"",
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
 }
 
 func mustHex(s string) []byte {
@@ -212,7 +229,11 @@ func TestUnknownIMSIIsRejectedAndHasNoLocation(t *testing.T) {
 	if err := card.Enable("8900101200000000002"); err != nil {
 		t.Fatal(err)
 	}
-	phone := &handset.Handset{Card: card}
+	b, err := bundle.New(bundle.Match{MCCMNC: "00101"}, "internet", "ims", "ims.mvno.test", "entitlement.mvno.test", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	phone := &handset.Handset{Card: card, Bundle: b}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	err = phone.Attach(ctx, p.tower)

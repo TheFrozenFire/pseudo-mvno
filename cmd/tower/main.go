@@ -80,7 +80,19 @@ func main() {
 
 	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
 	defer cancel()
-	phone := &handset.Handset{Card: card}
+	b, err := bundle.New(
+		bundle.Match{MCCMNC: "00101"},
+		"internet",
+		"ims",
+		"ims.mvno.test",
+		"entitlement.mvno.test",
+		"",
+		"",
+	)
+	if err != nil {
+		fail(err)
+	}
+	phone := &handset.Handset{Card: card, Bundle: b}
 	if err := phone.Attach(ctx, tw); err != nil {
 		fail(err)
 	}

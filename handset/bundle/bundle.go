@@ -1,11 +1,11 @@
 // Package bundle is the carrier software on a handset and the part of the
 // eUICC that software is allowed to see.
 //
-// A bundle carries the handset settings for one operator: the APN, the IMS
-// setting, and the entitlement server. It applies only to the profile the
-// eUICC currently has enabled, and only when that profile's operator identity
-// matches. The IMSI comes from the enabled profile. The settings come from
-// the bundle.
+// A bundle carries the handset settings for one operator: the default access
+// point, the IMS access point and IMS setting, and the entitlement server.
+// It applies only to the profile the eUICC currently has enabled, and only
+// when that profile's operator identity matches. The IMSI comes from the
+// enabled profile. The settings come from the bundle.
 //
 // Authentication keys stay inside the eUICC. Personalize installs them on a
 // profile. Authenticate is the USIM command the handset sends; the key is
@@ -54,6 +54,7 @@ type Settings struct {
 	ICCID             string
 	IMSI              string
 	APN               string
+	IMSAPN            string
 	IMS               string
 	EntitlementServer string
 }
@@ -69,6 +70,7 @@ type ProvisionRequest struct {
 type Bundle struct {
 	match             Match
 	apn               string
+	imsAPN            string
 	ims               string
 	entitlementServer string
 	smdp              string
@@ -76,13 +78,21 @@ type Bundle struct {
 }
 
 // New builds a bundle. mccmnc, apn, and the entitlement server are required.
-// smdp may be empty when this bundle only configures an already installed profile.
-func New(match Match, apn, ims, entitlementServer, smdp, matchingID string) (Bundle, error) {
+// imsAPN and ims are both set when the handset has an IMS access point, and
+// both empty when it does not. smdp may be empty when this bundle only
+// configures an already installed profile.
+func New(match Match, apn, imsAPN, ims, entitlementServer, smdp, matchingID string) (Bundle, error) {
 	if err := validateMCCMNC(match.MCCMNC); err != nil {
 		return Bundle{}, err
 	}
 	if apn == "" {
 		return Bundle{}, errors.New("APN is required")
+	}
+	if (imsAPN == "") != (ims == "") {
+		return Bundle{}, errors.New("IMS access point requires the IMS setting")
+	}
+	if imsAPN != "" && imsAPN == apn {
+		return Bundle{}, errors.New("IMS access point and the default access point are different")
 	}
 	if entitlementServer == "" {
 		return Bundle{}, errors.New("entitlement server is required")
@@ -95,6 +105,7 @@ func New(match Match, apn, ims, entitlementServer, smdp, matchingID string) (Bun
 			SPN:    match.SPN,
 		},
 		apn:               apn,
+		imsAPN:            imsAPN,
 		ims:               ims,
 		entitlementServer: entitlementServer,
 		smdp:              smdp,
@@ -119,6 +130,7 @@ func (b Bundle) Settings(card *EUICC) (Settings, error) {
 		ICCID:             profile.ICCID,
 		IMSI:              profile.IMSI,
 		APN:               b.apn,
+		IMSAPN:            b.imsAPN,
 		IMS:               b.ims,
 		EntitlementServer: b.entitlementServer,
 	}, nil
