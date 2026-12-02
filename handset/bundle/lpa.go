@@ -79,6 +79,7 @@ type Platform struct {
 	card      *EUICC
 	cert      []byte
 	servers   map[string]*smdp.Server
+	params    link.Params
 	off       bool
 	slow      bool
 	ambiguous bool
@@ -92,6 +93,15 @@ func NewPlatform(card *EUICC, cert []byte) *Platform {
 		cert:    append([]byte(nil), cert...),
 		servers: map[string]*smdp.Server{},
 	}
+}
+
+// SetParams sets the simulated link the next download dials. The zero value
+// is an immediate link.
+func (p *Platform) SetParams(params link.Params) {
+	if p == nil {
+		return
+	}
+	p.params = params
 }
 
 // AddSMDP registers the SM-DP+ the handset reaches at address.
@@ -148,7 +158,7 @@ func (p *Platform) Download(code ActivationCode, switchAfter bool) (Outcome, err
 	if server == nil {
 		return Outcome{}, ErrNoProfile
 	}
-	left, right := link.Pipe(link.Params{})
+	left, right := link.Pipe(p.params)
 	errc := make(chan error, 1)
 	go func() {
 		errc <- server.ServeConn(right)
