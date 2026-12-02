@@ -31,10 +31,14 @@ type dataPlane struct {
 	resp      chan gtp.Message
 	down      chan []byte
 	done      chan struct{}
+	stop      chan struct{}
 
-	mu  sync.Mutex
-	err error
+	stopOnce sync.Once
+	mu       sync.Mutex
+	err      error
 }
+
+var errClosed = errors.New("tower is closed")
 
 // OpenUserPlane opens the GTP-U tunnel for a PDN connection the handset has
 // already requested. The returned NAS message is the activate default bearer
@@ -59,19 +63,26 @@ func (t *Tower) OpenUserPlane(ctx context.Context, conn net.Conn, imsi, apn stri
 		resp:      make(chan gtp.Message, 1),
 		down:      make(chan []byte, 8),
 		done:      make(chan struct{}),
+		stop:      make(chan struct{}),
 	}
+	go d.read()
 	t.mu.Lock()
+	if t.closed {
+		t.mu.Unlock()
+		t.abortUserPlane(d, errClosed)
+		return nil, nil, errClosed
+	}
 	if t.data == nil {
 		t.data = map[planeKey]*dataPlane{}
 	}
 	if t.data[key] != nil {
 		t.mu.Unlock()
-		return nil, nil, fmt.Errorf("user plane for %s is already open", apn)
+		err := fmt.Errorf("user plane for %s is already open", apn)
+		t.abortUserPlane(d, err)
+		return nil, nil, err
 	}
 	t.data[key] = d
 	t.mu.Unlock()
-
-	go d.read()
 	req, err := gtp.SessionRequestMessage(gtp.SessionRequest{
 		IMSI: imsi,
 		APN:  apn,
@@ -118,14 +129,17 @@ func (t *Tower) OpenUserPlane(ctx context.Context, conn net.Conn, imsi, apn stri
 		t.abortUserPlane(d, err)
 		return nil, nil, err
 	}
+	d.mu.Lock()
 	d.remote = answer.TEID
 	d.ue = append(net.IP(nil), answer.UE...)
-	activate, err := nas.ActivateDefaultBearerRequest(pdn.ebi, pdn.pti, pdn.qci, apn, d.ue)
+	ue := append(net.IP(nil), d.ue...)
+	d.mu.Unlock()
+	activate, err := nas.ActivateDefaultBearerRequest(pdn.ebi, pdn.pti, pdn.qci, apn, ue)
 	if err != nil {
 		t.abortUserPlane(d, err)
 		return nil, nil, err
 	}
-	return append(net.IP(nil), d.ue...), activate, nil
+	return ue, activate, nil
 }
 
 // ConfirmBearer records the handset's acceptance of the default bearer.
@@ -136,6 +150,9 @@ func (t *Tower) ConfirmBearer(imsi, apn string, pdu []byte) error {
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.closed {
+		return errClosed
+	}
 	sec, ok := t.sec[imsi]
 	if !ok {
 		return errors.New("handset is not attached")
@@ -167,6 +184,12 @@ func (t *Tower) CloseSession(imsi, apn string) {
 // A destination on an access point's own network uses that tunnel. Any other
 // destination uses the default access point.
 func (t *Tower) SendUser(imsi string, dst net.IP, payload []byte) error {
+	t.mu.Lock()
+	closed := t.closed
+	t.mu.Unlock()
+	if closed {
+		return errClosed
+	}
 	d := t.route(imsi, dst)
 	if d == nil {
 		return ErrNoUserPlane
@@ -217,10 +240,13 @@ func (t *Tower) route(imsi string, dst net.IP) *dataPlane {
 	defer t.mu.Unlock()
 	var fallback *dataPlane
 	for key, d := range t.data {
-		if key.imsi != imsi || !d.confirmed || d.ue == nil {
+		d.mu.Lock()
+		ue := append(net.IP(nil), d.ue...)
+		d.mu.Unlock()
+		if key.imsi != imsi || !d.confirmed || ue == nil {
 			continue
 		}
-		if sameNetwork(d.ue, dst) {
+		if sameNetwork(ue, dst) {
 			return d
 		}
 		if d.isDefault {
@@ -251,6 +277,7 @@ func sameNetwork(ue, dst net.IP) bool {
 
 func (t *Tower) abortUserPlane(d *dataPlane, err error) {
 	d.fail(err)
+	d.halt()
 	_ = d.conn.Close()
 	<-d.done
 	t.mu.Lock()
@@ -270,7 +297,9 @@ func (d *dataPlane) read() {
 			return
 		}
 		if msg.Version == 2 && msg.Type == gtp.CreateSessionResponse {
-			d.resp <- msg
+			if !send(d.resp, msg, d.stop) {
+				return
+			}
 			continue
 		}
 		if msg.Version != 1 || msg.Type != gtp.GPDU || msg.TEID != d.local {
@@ -282,11 +311,29 @@ func (d *dataPlane) read() {
 			d.fail(err)
 			return
 		}
-		if d.ue != nil && !dst.Equal(d.ue) {
+		d.mu.Lock()
+		ue := append(net.IP(nil), d.ue...)
+		d.mu.Unlock()
+		if ue != nil && !dst.Equal(ue) {
 			d.fail(fmt.Errorf("tower: downlink addressed to %s", dst))
 			return
 		}
-		d.down <- payload
+		if !send(d.down, payload, d.stop) {
+			return
+		}
+	}
+}
+
+func (d *dataPlane) halt() {
+	d.stopOnce.Do(func() { close(d.stop) })
+}
+
+func send[T any](ch chan T, v T, stop <-chan struct{}) bool {
+	select {
+	case ch <- v:
+		return true
+	case <-stop:
+		return false
 	}
 }
 

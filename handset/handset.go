@@ -17,8 +17,20 @@ import (
 	"github.com/TheFrozenFire/pseudo-mvno/handset/app"
 	"github.com/TheFrozenFire/pseudo-mvno/handset/bundle"
 	"github.com/TheFrozenFire/pseudo-mvno/nas"
-	"github.com/TheFrozenFire/pseudo-mvno/tower"
 )
+
+// Visited is the network the handset registers with. The handset asks it to
+// attach and to open bearers. It does not speak Diameter.
+type Visited interface {
+	ServingPLMN() []byte
+	Attach(context.Context, nas.UE) error
+	RequestPDN(imsi string, pdu []byte) error
+	OpenUserPlane(ctx context.Context, conn net.Conn, imsi, apn string) (net.IP, []byte, error)
+	ConfirmBearer(imsi, apn string, pdu []byte) error
+	CloseSession(imsi, apn string)
+	SendUser(imsi string, dst net.IP, payload []byte) error
+	ReceiveUser(ctx context.Context, imsi, apn string) ([]byte, error)
+}
 
 // Bearer is one default bearer the network has activated.
 type Bearer struct {
@@ -46,21 +58,22 @@ type Handset struct {
 // authentication challenge here, and sends Update-Location only after the
 // eUICC's response matches. The handset then requests the access points
 // named by the OS radio profile.
-func (h *Handset) Attach(ctx context.Context, tw *tower.Tower) error {
+func (h *Handset) Attach(ctx context.Context, tw Visited) error {
 	if h.Card == nil {
 		return errors.New("handset has no eUICC")
 	}
-	if len(tw.VisitedPLMN) != 3 {
+	plmn := tw.ServingPLMN()
+	if len(plmn) != 3 {
 		return errors.New("serving network is 3 bytes")
 	}
 	settings, err := h.Bundle.Settings(h.Card)
 	if err != nil {
 		return err
 	}
-	h.serving = append([]byte(nil), tw.VisitedPLMN...)
+	h.serving = append([]byte(nil), plmn...)
 	h.apn = settings.APN
 	h.imsAPN = settings.IMSAPN
-	if _, err := tw.Attach(ctx, h); err != nil {
+	if err := tw.Attach(ctx, h); err != nil {
 		return err
 	}
 	imsi, err := h.IMSI()
@@ -79,7 +92,7 @@ func (h *Handset) Attach(ctx context.Context, tw *tower.Tower) error {
 	return requestPDN(tw, imsi, 2, settings.IMSAPN)
 }
 
-func requestPDN(tw *tower.Tower, imsi string, pti byte, apn string) error {
+func requestPDN(tw Visited, imsi string, pti byte, apn string) error {
 	pdu, err := nas.PDNConnectivityRequest(pti, apn)
 	if err != nil {
 		return err
@@ -89,7 +102,7 @@ func requestPDN(tw *tower.Tower, imsi string, pti byte, apn string) error {
 
 // Session opens the GTP-U tunnel for one requested access point and accepts
 // the default bearer the tower activates.
-func (h *Handset) Session(ctx context.Context, tw *tower.Tower, apn string, conn net.Conn) (net.IP, error) {
+func (h *Handset) Session(ctx context.Context, tw Visited, apn string, conn net.Conn) (net.IP, error) {
 	imsi, err := h.IMSI()
 	if err != nil {
 		return nil, err
@@ -107,7 +120,7 @@ func (h *Handset) Session(ctx context.Context, tw *tower.Tower, apn string, conn
 
 // Sessions opens the default tunnel and, when the bundle configured IMS, the
 // IMS tunnel.
-func (h *Handset) Sessions(ctx context.Context, tw *tower.Tower, internet, ims net.Conn) error {
+func (h *Handset) Sessions(ctx context.Context, tw Visited, internet, ims net.Conn) error {
 	if h.apn == "" {
 		return errors.New("handset has no access point")
 	}
@@ -137,7 +150,7 @@ func (h *Handset) Bearer(apn string) (Bearer, bool) {
 	return b, true
 }
 
-func (h *Handset) acceptBearer(tw *tower.Tower, imsi, apn string, ip net.IP, pdu []byte) error {
+func (h *Handset) acceptBearer(tw Visited, imsi, apn string, ip net.IP, pdu []byte) error {
 	got, err := nas.ParseActivateDefaultBearer(pdu)
 	if err != nil {
 		return err
@@ -291,7 +304,7 @@ func takeBlock(b []byte, n int) (field, rest []byte, err error) {
 }
 
 // Send asks the tower to carry payload to dst on the open user-plane session.
-func (h *Handset) Send(ctx context.Context, tw *tower.Tower, dst net.IP, payload []byte) error {
+func (h *Handset) Send(ctx context.Context, tw Visited, dst net.IP, payload []byte) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -303,7 +316,7 @@ func (h *Handset) Send(ctx context.Context, tw *tower.Tower, dst net.IP, payload
 }
 
 // Receive returns the next payload the gateway sent on the apn tunnel.
-func (h *Handset) Receive(ctx context.Context, tw *tower.Tower, apn string) ([]byte, error) {
+func (h *Handset) Receive(ctx context.Context, tw Visited, apn string) ([]byte, error) {
 	imsi, err := h.IMSI()
 	if err != nil {
 		return nil, err

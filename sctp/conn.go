@@ -190,14 +190,17 @@ func Dial(ctx context.Context, pc net.PacketConn, remote net.Addr) (*Conn, error
 	}
 	myTag, err := randU32()
 	if err != nil {
+		_ = pc.Close()
 		return nil, err
 	}
 	myTSN, err := randU32()
 	if err != nil {
+		_ = pc.Close()
 		return nil, err
 	}
 	src, err := randPort()
 	if err != nil {
+		_ = pc.Close()
 		return nil, err
 	}
 	c := newConn(pc, remote)

@@ -26,6 +26,12 @@ const (
 	plainEMM     = 0x07
 )
 
+// UE is the mobile that answers a NAS message.
+type UE interface {
+	IMSI() (string, error)
+	NAS(pdu []byte) ([]byte, error)
+}
+
 // AuthenticationRequest builds an authentication request. ksi is the native key set identifier, 0 to 6.
 func AuthenticationRequest(ksi byte, rand, autn []byte) ([]byte, error) {
 	if ksi > 6 {

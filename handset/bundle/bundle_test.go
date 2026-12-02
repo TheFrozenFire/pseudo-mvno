@@ -70,6 +70,21 @@ func TestEnabledProfileSuppliesTheIMSIAndTheBundleSuppliesTheAPN(t *testing.T) {
 	}
 }
 
+func TestIMSAccessPointCannotBeTheDefault(t *testing.T) {
+	_, err := bundle.New(
+		bundle.Match{MCCMNC: "00101"},
+		apn,
+		apn,
+		"ims.mvno.test",
+		"entitlement.mvno.test",
+		"",
+		"",
+	)
+	if err == nil || err.Error() != "IMS access point and the default access point are the same" {
+		t.Fatalf("New: %v", err)
+	}
+}
+
 func TestBundleDoesNotApplyToAnotherOperator(t *testing.T) {
 	card := cardWithEnabledProfile(t)
 	otherOp, err := bundle.New(

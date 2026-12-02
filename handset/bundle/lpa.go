@@ -1,11 +1,12 @@
 package bundle
 
 import (
+	"context"
 	"crypto/subtle"
 	"errors"
+	"net"
 	"strings"
 
-	"github.com/TheFrozenFire/pseudo-mvno/link"
 	"github.com/TheFrozenFire/pseudo-mvno/smdp"
 )
 
@@ -78,8 +79,8 @@ type Subscription struct {
 type Platform struct {
 	card      *EUICC
 	cert      []byte
-	servers   map[string]*smdp.Server
-	params    link.Params
+	dial      func(address string) (net.Conn, func() error, error)
+	ctx       context.Context
 	off       bool
 	slow      bool
 	ambiguous bool
@@ -89,27 +90,27 @@ type Platform struct {
 // hash. Privilege is whether an enabled profile's access rules contain it.
 func NewPlatform(card *EUICC, cert []byte) *Platform {
 	return &Platform{
-		card:    card,
-		cert:    append([]byte(nil), cert...),
-		servers: map[string]*smdp.Server{},
+		card: card,
+		cert: append([]byte(nil), cert...),
 	}
 }
 
-// SetParams sets the simulated link the next download dials. The zero value
-// is an immediate link.
-func (p *Platform) SetParams(params link.Params) {
+// SetDial tells the platform how to reach an SM-DP+. The function returns the
+// connection and a wait for the peer's result. The platform speaks only the
+// client side of that connection.
+func (p *Platform) SetDial(dial func(address string) (net.Conn, func() error, error)) {
 	if p == nil {
 		return
 	}
-	p.params = params
+	p.dial = dial
 }
 
-// AddSMDP registers the SM-DP+ the handset reaches at address.
-func (p *Platform) AddSMDP(address string, server *smdp.Server) {
+// SetContext aborts a download when ctx is cancelled.
+func (p *Platform) SetContext(ctx context.Context) {
 	if p == nil {
 		return
 	}
-	p.servers[address] = server
+	p.ctx = ctx
 }
 
 // SetOff marks the eUICC powered down. A nil card is a missing eUICC, which
@@ -154,22 +155,40 @@ func (p *Platform) Download(code ActivationCode, switchAfter bool) (Outcome, err
 	if p.card.enabled != "" {
 		return Outcome{}, ErrActiveProfile
 	}
-	server := p.servers[code.SMDP]
-	if server == nil {
+	if p.dial == nil {
 		return Outcome{}, ErrNoProfile
 	}
-	left, right := link.Pipe(p.params)
-	errc := make(chan error, 1)
-	go func() {
-		errc <- server.ServeConn(right)
-	}()
-	meta, err := smdp.Exchange(left, euiccSession{card: p.card}, code.SMDP, code.MatchingID)
-	srvErr := <-errc
+	if err := contextErr(p.ctx); err != nil {
+		return Outcome{}, err
+	}
+	conn, finish, err := p.dial(code.SMDP)
 	if err != nil {
 		return Outcome{}, err
 	}
-	if srvErr != nil {
-		return Outcome{}, srvErr
+	stop := make(chan struct{})
+	if p.ctx != nil {
+		go func() {
+			select {
+			case <-p.ctx.Done():
+				_ = conn.Close()
+			case <-stop:
+			}
+		}()
+	}
+	meta, err := smdp.Exchange(conn, euiccSession{card: p.card}, code.SMDP, code.MatchingID)
+	close(stop)
+	var peer error
+	if finish != nil {
+		peer = finish()
+	}
+	if cancelled := contextErr(p.ctx); cancelled != nil {
+		return Outcome{}, cancelled
+	}
+	if err != nil {
+		return Outcome{}, err
+	}
+	if peer != nil {
+		return Outcome{}, peer
 	}
 	enabled := false
 	if switchAfter {
@@ -241,6 +260,13 @@ func (p *Platform) Subscriptions() []Subscription {
 		})
 	}
 	return out
+}
+
+func contextErr(ctx context.Context) error {
+	if ctx == nil {
+		return nil
+	}
+	return context.Cause(ctx)
 }
 
 func allows(access [][]byte, cert []byte) bool {

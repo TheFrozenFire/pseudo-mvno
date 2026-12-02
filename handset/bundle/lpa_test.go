@@ -3,10 +3,12 @@ package bundle_test
 import (
 	"bytes"
 	"errors"
+	"net"
 	"reflect"
 	"testing"
 
 	"github.com/TheFrozenFire/pseudo-mvno/handset/bundle"
+	"github.com/TheFrozenFire/pseudo-mvno/link"
 	"github.com/TheFrozenFire/pseudo-mvno/smdp"
 )
 
@@ -181,7 +183,7 @@ func TestAnUnprovisionedCardIsRefusedByTheSMDP(t *testing.T) {
 		t.Fatal(err)
 	}
 	lpa := bundle.NewPlatform(card, nil)
-	lpa.AddSMDP("smdp.mvno.test", dep.Server())
+	lpa.SetDial(dialSMDP(dep.Server(), "smdp.mvno.test"))
 	if _, err := lpa.Download(code(), true); !errors.Is(err, smdp.ErrNoIdentity) {
 		t.Fatalf("download: %v", err)
 	}
@@ -293,8 +295,20 @@ func attachAt(t *testing.T, card *bundle.EUICC, cert []byte, order smdp.Order, a
 		t.Fatal(err)
 	}
 	lpa := bundle.NewPlatform(card, cert)
-	lpa.AddSMDP(address, dep.Server())
+	lpa.SetDial(dialSMDP(dep.Server(), address))
 	return lpa, dep.Server()
+}
+
+func dialSMDP(server *smdp.Server, address string) func(string) (net.Conn, func() error, error) {
+	return func(got string) (net.Conn, func() error, error) {
+		if got != address {
+			return nil, nil, bundle.ErrNoProfile
+		}
+		left, right := link.Pipe(link.Params{})
+		errc := make(chan error, 1)
+		go func() { errc <- server.ServeConn(right) }()
+		return left, func() error { return <-errc }, nil
+	}
 }
 
 func downloadOrder(bound, profileICCID, profileIMSI string, access [][]byte) smdp.Order {

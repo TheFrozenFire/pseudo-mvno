@@ -94,6 +94,7 @@ func openUserPlane(t *testing.T, p peers, phone *handset.Handset, ctx context.Co
 		errc <- gw.Serve(gwConn)
 	}()
 	t.Cleanup(func() {
+		gw.Close()
 		_ = gwConn.Close()
 		_ = towerConn.Close()
 		if err := <-errc; err != nil {

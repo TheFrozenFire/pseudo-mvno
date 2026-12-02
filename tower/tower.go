@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"sync"
 	"time"
 
@@ -45,16 +46,7 @@ var ErrNonEPSAuthentication = errors.New("non-EPS authentication unacceptable")
 var ErrAuthenticationRejected = errors.New("authentication rejected")
 
 // UE is the handset at the NAS end of this tower.
-type UE interface {
-	IMSI() (string, error)
-	NAS(pdu []byte) ([]byte, error)
-}
-
-// Result is what a successful attach leaves with the tower.
-// The handset's response is checked here. The ASME key stays on the tower.
-type Result struct {
-	MSISDN string
-}
+type UE = nas.UE
 
 type epsSecurity struct {
 	kasme  []byte
@@ -70,6 +62,7 @@ type Tower struct {
 	VisitedPLMN []byte
 
 	mu      sync.Mutex
+	closed  bool
 	conn    diam.Conn
 	seq     uint64
 	waiters map[string]chan *diam.Message
@@ -145,10 +138,11 @@ func (t *Tower) Connect(conn net.Conn) error {
 // Close closes the Diameter connection and the user-plane sessions.
 func (t *Tower) Close() {
 	t.mu.Lock()
+	t.closed = true
 	c := t.conn
 	t.conn = nil
 	planes := t.data
-	t.data = nil
+	t.data = map[planeKey]*dataPlane{}
 	t.mu.Unlock()
 	if c != nil {
 		c.Close()
@@ -158,24 +152,29 @@ func (t *Tower) Close() {
 	}
 }
 
+// ServingPLMN is the visited network identity the handset uses while it is here.
+func (t *Tower) ServingPLMN() []byte {
+	return append([]byte(nil), t.VisitedPLMN...)
+}
+
 // Attach authenticates ue and, once the card's response matches, records this tower as its location.
-func (t *Tower) Attach(ctx context.Context, ue UE) (Result, error) {
+func (t *Tower) Attach(ctx context.Context, ue UE) error {
 	if err := ctx.Err(); err != nil {
-		return Result{}, err
+		return err
 	}
 	imsi, err := ue.IMSI()
 	if err != nil {
-		return Result{}, err
+		return err
 	}
 	t.mu.Lock()
 	c := t.conn
 	t.mu.Unlock()
 	if c == nil {
-		return Result{}, errors.New("tower is not connected")
+		return errors.New("tower is not connected")
 	}
 	meta, ok := smpeer.FromContext(c.Context())
 	if !ok {
-		return Result{}, errors.New("home peer identity is missing")
+		return errors.New("home peer identity is missing")
 	}
 
 	done := make(chan struct{})
@@ -190,50 +189,50 @@ func (t *Tower) Attach(ctx context.Context, ue UE) (Result, error) {
 
 	vector, err := t.authentication(ctx, c, meta, imsi, nil)
 	if err != nil {
-		return Result{}, err
+		return err
 	}
 	var kasme []byte
 	for attempt := 0; attempt < 2; attempt++ {
 		request, err := nas.AuthenticationRequest(0, vector.RAND, vector.AUTN)
 		if err != nil {
-			return Result{}, err
+			return err
 		}
 		response, err := ue.NAS(request)
 		if err != nil {
-			return Result{}, err
+			return err
 		}
 		if res, ok, err := authenticationResponse(response); err != nil {
-			return Result{}, err
+			return err
 		} else if ok {
 			if subtle.ConstantTimeCompare(res, vector.XRES) != 1 {
-				return Result{}, ErrAuthenticationRejected
+				return ErrAuthenticationRejected
 			}
 			kasme = vector.KASME
 			break
 		}
 		cause, auts, err := nas.ParseAuthenticationFailure(response)
 		if err != nil {
-			return Result{}, err
+			return err
 		}
 		switch cause {
 		case nas.CauseMACFailure:
-			return Result{}, ErrMACFailure
+			return ErrMACFailure
 		case nas.CauseNonEPSAuthenticationUnacceptable:
-			return Result{}, ErrNonEPSAuthentication
+			return ErrNonEPSAuthentication
 		case nas.CauseSynchFailure:
 			if attempt == 1 {
-				return Result{}, ErrSynchFailure
+				return ErrSynchFailure
 			}
 			vector, err = t.authentication(ctx, c, meta, imsi, append(append([]byte{}, vector.RAND...), auts...))
 			if err != nil {
-				return Result{}, err
+				return err
 			}
 		default:
-			return Result{}, fmt.Errorf("EMM cause %d", cause)
+			return fmt.Errorf("EMM cause %d", cause)
 		}
 	}
 	if kasme == nil {
-		return Result{}, ErrSynchFailure
+		return ErrSynchFailure
 	}
 
 	ulaMsg, err := t.exchange(ctx, c, meta, diam.UpdateLocation, imsi, func(m *diam.Message) {
@@ -242,11 +241,11 @@ func (t *Tower) Attach(ctx context.Context, ue UE) (Result, error) {
 		m.NewAVP(avp.VisitedPLMNID, avp.Mbit, vendor3GPP, datatype.OctetString(t.plmn))
 	})
 	if err != nil {
-		return Result{}, err
+		return err
 	}
 	msisdn, points, err := subscriptionFromULA(ulaMsg)
 	if err != nil {
-		return Result{}, err
+		return err
 	}
 	t.mu.Lock()
 	t.sec[imsi] = epsSecurity{
@@ -256,7 +255,7 @@ func (t *Tower) Attach(ctx context.Context, ue UE) (Result, error) {
 		pdn:    map[string]acceptedPDN{},
 	}
 	t.mu.Unlock()
-	return Result{MSISDN: msisdn}, nil
+	return nil
 }
 
 // KASME returns the ASME key this tower derived for imsi.
@@ -268,6 +267,22 @@ func (t *Tower) KASME(imsi string) ([]byte, bool) {
 		return nil, false
 	}
 	return append([]byte(nil), sec.kasme...), true
+}
+
+// Requested returns the access-point names the handset has asked to connect, in order.
+func (t *Tower) Requested(imsi string) []string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	sec, ok := t.sec[imsi]
+	if !ok {
+		return nil
+	}
+	names := make([]string, 0, len(sec.pdn))
+	for name := range sec.pdn {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	return names
 }
 
 // Subscription returns the access points the home service sent for imsi.

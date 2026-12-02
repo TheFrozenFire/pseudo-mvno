@@ -43,6 +43,7 @@ func Listen(pc net.PacketConn) (*Listener, error) {
 	}
 	secret := make([]byte, 32)
 	if _, err := rand.Read(secret); err != nil {
+		_ = pc.Close()
 		return nil, err
 	}
 	l := &Listener{

@@ -100,6 +100,7 @@ func TestTheBundleChoosesWhichAccessPointsAreRequested(t *testing.T) {
 	errc := make(chan error, 1)
 	go func() { errc <- gw.Serve(gwConn) }()
 	t.Cleanup(func() {
+		gw.Close()
 		_ = gwConn.Close()
 		_ = towerConn.Close()
 		<-errc
@@ -131,7 +132,7 @@ func TestAttachRejectsAnUnsubscribedAccessPoint(t *testing.T) {
 	}
 	phone.Bundle = other
 	err = phone.Attach(ctx, p.tower)
-	if !errors.Is(err, tower.ErrNotDefaultAccessPoint) && !errors.Is(err, tower.ErrAccessPointNotSubscribed) {
+	if !errors.Is(err, tower.ErrAccessPointNotSubscribed) {
 		t.Fatalf("Attach error = %v", err)
 	}
 	if _, ok := phone.Bearer("corp"); ok {
@@ -180,6 +181,7 @@ func twoTunnels(t *testing.T) (*gateway.Gateway, net.Conn, net.Conn) {
 	go func() { errc <- gw.Serve(inGW) }()
 	go func() { errc <- gw.Serve(imsGW) }()
 	t.Cleanup(func() {
+		gw.Close()
 		_ = inGW.Close()
 		_ = inTower.Close()
 		_ = imsGW.Close()

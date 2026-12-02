@@ -48,6 +48,8 @@ type Gateway struct {
 	sessions map[string]*session
 	teid     uint32
 	packets  chan Packet
+	stop     chan struct{}
+	stopOnce sync.Once
 }
 
 type session struct {
@@ -80,7 +82,16 @@ func New() *Gateway {
 	return &Gateway{
 		sessions: map[string]*session{},
 		packets:  make(chan Packet, 8),
+		stop:     make(chan struct{}),
 	}
+}
+
+// Close unblocks Serve. It does not close the tunnel connections.
+func (g *Gateway) Close() {
+	if g == nil {
+		return
+	}
+	g.stopOnce.Do(func() { close(g.stop) })
 }
 
 // Addr is the gateway address on the internet access point.
@@ -114,7 +125,7 @@ func (g *Gateway) Serve(conn net.Conn) error {
 	if err != nil {
 		return err
 	}
-	s, cause, err := g.accept(req)
+	s, cause, err := g.reserve(req, conn)
 	if err != nil {
 		return err
 	}
@@ -131,7 +142,6 @@ func (g *Gateway) Serve(conn net.Conn) error {
 		}
 		return nil
 	}
-	s.conn = conn
 	answer := gtp.SessionResponse{
 		Cause: gtp.CauseAccepted,
 		TEID:  s.own,
@@ -162,17 +172,22 @@ func (g *Gateway) Serve(conn net.Conn) error {
 			g.drop(s)
 			return err
 		}
-		g.packets <- Packet{IMSI: s.imsi, APN: s.apn, Src: src, Dst: dst, Payload: payload}
+		select {
+		case g.packets <- Packet{IMSI: s.imsi, APN: s.apn, Src: src, Dst: dst, Payload: payload}:
+		case <-g.stop:
+			g.drop(s)
+			return nil
+		}
 	}
 }
 
-func (g *Gateway) accept(req gtp.SessionRequest) (*session, uint8, error) {
+func (g *Gateway) reserve(req gtp.SessionRequest, conn net.Conn) (*session, uint8, error) {
 	netw, known := networks[req.APN]
-	g.mu.Lock()
-	defer g.mu.Unlock()
 	if !known {
 		return nil, gtp.CauseUnknownAPN, nil
 	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
 	if _, exists := g.sessions[req.APN]; exists {
 		return nil, gtp.CauseNoResources, nil
 	}
@@ -184,6 +199,7 @@ func (g *Gateway) accept(req gtp.SessionRequest) (*session, uint8, error) {
 		local:  append(net.IP(nil), netw.gateway...),
 		remote: req.TEID,
 		own:    g.teid,
+		conn:   conn,
 		qos:    req.QoS,
 		ul:     req.UplinkKbps,
 		dl:     req.DownlinkKbps,
@@ -214,15 +230,20 @@ func (g *Gateway) Next(ctx context.Context) (Packet, error) {
 func (g *Gateway) Send(imsi, apn string, payload []byte) error {
 	g.mu.Lock()
 	s := g.sessions[apn]
-	g.mu.Unlock()
 	if s == nil || s.imsi != imsi || s.conn == nil {
+		g.mu.Unlock()
 		return ErrNoSession
 	}
-	packet, err := gtp.IPv4(s.local, s.ue, payload)
+	conn := s.conn
+	local := append(net.IP(nil), s.local...)
+	ue := append(net.IP(nil), s.ue...)
+	remote := s.remote
+	g.mu.Unlock()
+	packet, err := gtp.IPv4(local, ue, payload)
 	if err != nil {
 		return err
 	}
-	return gtp.Write(s.conn, gtp.TPDU(s.remote, packet))
+	return gtp.Write(conn, gtp.TPDU(remote, packet))
 }
 
 func causeIE(cause uint8) []byte {

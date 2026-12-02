@@ -3,11 +3,13 @@ package app_test
 import (
 	"bytes"
 	"errors"
+	"net"
 	"testing"
 
 	"github.com/TheFrozenFire/pseudo-mvno/aka"
 	"github.com/TheFrozenFire/pseudo-mvno/handset/app"
 	"github.com/TheFrozenFire/pseudo-mvno/handset/bundle"
+	"github.com/TheFrozenFire/pseudo-mvno/link"
 	"github.com/TheFrozenFire/pseudo-mvno/smdp"
 )
 
@@ -212,7 +214,16 @@ func readyCard(t *testing.T, cert []byte) (*bundle.EUICC, *bundle.Platform) {
 		t.Fatal(err)
 	}
 	lpa := bundle.NewPlatform(card, cert)
-	lpa.AddSMDP("smdp.mvno.test", dep.Server())
+	server := dep.Server()
+	lpa.SetDial(func(address string) (net.Conn, func() error, error) {
+		if address != "smdp.mvno.test" {
+			return nil, nil, bundle.ErrNoProfile
+		}
+		left, right := link.Pipe(link.Params{})
+		errc := make(chan error, 1)
+		go func() { errc <- server.ServeConn(right) }()
+		return left, func() error { return <-errc }, nil
+	})
 	return card, lpa
 }
 

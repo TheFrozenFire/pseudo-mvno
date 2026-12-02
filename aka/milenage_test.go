@@ -104,15 +104,25 @@ func TestKASMEUsesTheServingNetworkAndTheConcealedSequence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(kasme) != 32 {
-		t.Fatalf("KASME is %d bytes", len(kasme))
+	const want = "e4903528c0cc772066d77f3de4f6855d26e7e75bc06642e69d05b284e7ee9007"
+	if hex.EncodeToString(kasme) != want {
+		t.Fatalf("KASME %x", kasme)
 	}
-	other, err := KASME(out.CK, out.IK, []byte{0x00, 0xf1, 0x20}, concealed)
+	otherNet, err := KASME(out.CK, out.IK, []byte{0x00, 0xf1, 0x20}, concealed)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if bytes.Equal(kasme, other) {
+	if bytes.Equal(kasme, otherNet) {
 		t.Fatal("KASME ignored the serving network")
+	}
+	otherSQN := append([]byte(nil), concealed...)
+	otherSQN[0] ^= 0xff
+	otherSeq, err := KASME(out.CK, out.IK, snid, otherSQN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(kasme, otherSeq) {
+		t.Fatal("KASME ignored the concealed sequence")
 	}
 }
 

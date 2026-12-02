@@ -73,7 +73,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 	if err != nil {
 		return Report{}, err
 	}
-	card, lpa, application, err := activate(params, k, opc)
+	card, lpa, application, err := activate(ctx, params, k, opc)
 	if err != nil {
 		return Report{}, err
 	}
@@ -158,7 +158,7 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 	}, nil
 }
 
-func activate(params link.Params, k, opc []byte) (*bundle.EUICC, *bundle.Platform, *app.App, error) {
+func activate(ctx context.Context, params link.Params, k, opc []byte) (*bundle.EUICC, *bundle.Platform, *app.App, error) {
 	cert := []byte("mvno-app")
 	dep, err := smdp.Deploy(smdpHost, smdp.Order{
 		MatchingID: matchingID,
@@ -190,8 +190,17 @@ func activate(params link.Params, k, opc []byte) (*bundle.EUICC, *bundle.Platfor
 		return nil, nil, nil, err
 	}
 	lpa := bundle.NewPlatform(card, cert)
-	lpa.SetParams(params)
-	lpa.AddSMDP(smdpHost, dep.Server())
+	lpa.SetContext(ctx)
+	server := dep.Server()
+	lpa.SetDial(func(address string) (net.Conn, func() error, error) {
+		if address != smdpHost {
+			return nil, nil, bundle.ErrNoProfile
+		}
+		left, right := link.Pipe(params)
+		errc := make(chan error, 1)
+		go func() { errc <- server.ServeConn(right) }()
+		return left, func() error { return <-errc }, nil
+	})
 	application, err := app.New(spn, app.StrategyDefault, lpa, card)
 	if err != nil {
 		return nil, nil, nil, err
@@ -213,6 +222,8 @@ func connect(ctx context.Context, params link.Params, k, opc []byte) (*home.Serv
 	ln, err := sctp.Listen(serverPkt)
 	if err != nil {
 		_ = svc.Close()
+		_ = serverPkt.Close()
+		_ = clientPkt.Close()
 		return nil, nil, nil, err
 	}
 	errc := make(chan error, 1)
@@ -252,6 +263,7 @@ func bearers(ctx context.Context, params link.Params, phone *handset.Handset, tw
 	go func() { errc <- gw.Serve(inGW) }()
 	go func() { errc <- gw.Serve(imsGW) }()
 	stop := func() error {
+		gw.Close()
 		_ = inGW.Close()
 		_ = inTower.Close()
 		_ = imsGW.Close()

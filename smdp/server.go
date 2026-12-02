@@ -123,7 +123,7 @@ func (s *Server) Sessions() int {
 	return s.sessions
 }
 
-// ServeConn runs one download. The matching ID is spent when the package is issued.
+// ServeConn runs one download. The matching ID is spent when the package is sent.
 func (s *Server) ServeConn(conn net.Conn) error {
 	defer conn.Close()
 	s.mu.Lock()
@@ -195,6 +195,7 @@ func (s *Server) ServeConn(conn net.Conn) error {
 		return s.refuse(conn, err)
 	}
 	if err := writeMsg(conn, kindPackage, pkg); err != nil {
+		s.unclaim(order.MatchingID)
 		return err
 	}
 	var note notifyDTO

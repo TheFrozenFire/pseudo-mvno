@@ -87,7 +87,9 @@ func TestRejectedCookieDoesNotEstablish(t *testing.T) {
 	}
 	defer ln.Close()
 	accepted := make(chan net.Conn, 1)
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		c, err := ln.Accept()
 		if err == nil {
 			accepted <- c
@@ -99,11 +101,15 @@ func TestRejectedCookieDoesNotEstablish(t *testing.T) {
 	if err == nil {
 		t.Fatal("dial established after a bad cookie")
 	}
+	if err := ln.Close(); err != nil {
+		t.Fatal(err)
+	}
+	<-done
 	select {
 	case c := <-accepted:
 		c.Close()
 		t.Fatal("listener accepted an association")
-	case <-time.After(150 * time.Millisecond):
+	default:
 	}
 }
 

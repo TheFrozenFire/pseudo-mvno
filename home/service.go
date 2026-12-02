@@ -194,7 +194,9 @@ func (s *Service) writeAnswer(c diam.Conn, m *diam.Message, code uint32, session
 	if extra != nil {
 		extra(a)
 	}
-	_, _ = a.WriteTo(c)
+	if _, err := a.WriteTo(c); err != nil {
+		c.Close()
+	}
 }
 
 func sessionOf(m *diam.Message) datatype.Type {

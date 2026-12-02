@@ -100,7 +100,7 @@ func New(match Match, apn, imsAPN, ims, entitlementServer, smdp, matchingID stri
 		return Bundle{}, errors.New("IMS access point requires the IMS setting")
 	}
 	if imsAPN != "" && imsAPN == apn {
-		return Bundle{}, errors.New("IMS access point and the default access point are different")
+		return Bundle{}, errors.New("IMS access point and the default access point are the same")
 	}
 	if entitlementServer == "" {
 		return Bundle{}, errors.New("entitlement server is required")

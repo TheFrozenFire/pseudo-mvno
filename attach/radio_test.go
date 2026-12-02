@@ -62,15 +62,26 @@ func TestAttachUsesTheRadioProfileRatherThanTheAppConfig(t *testing.T) {
 	if err := phone.Attach(ctx, p.tower); err != nil {
 		t.Fatalf("Attach: %v", err)
 	}
-	points, ok := p.tower.Subscription(imsi)
-	if !ok {
-		t.Fatal("tower has no subscription")
+	if got := p.tower.Requested(imsi); len(got) != 2 || got[0] != "ims" || got[1] != "internet" {
+		t.Fatalf("requested %v", got)
 	}
-	if !accessPoint(points, "internet", 1, true, 9, 9, false, true, 50_000_000, 150_000_000) {
-		t.Fatalf("internet = %+v", points)
+
+	data := startPeers(t, testSubscriber(), link.Params{})
+	dataPhone := privilegedHandset(t, cert)
+	dataOnly, err := bundle.New(
+		bundle.Match{MCCMNC: "00101", SPN: "MVNO"},
+		"internet", "", "", "entitlement.radio.mvno.test", "", "",
+	)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !accessPoint(points, "ims", 2, false, 5, 1, true, false, 1_000_000, 1_000_000) {
-		t.Fatalf("ims = %+v", points)
+	dataPhone.Bundle = dataOnly
+	dataPhone.App = phone.App
+	if err := dataPhone.Attach(ctx, data.tower); err != nil {
+		t.Fatalf("data-only attach: %v", err)
+	}
+	if got := data.tower.Requested(imsi); len(got) != 1 || got[0] != "internet" {
+		t.Fatalf("data-only requested %v", got)
 	}
 }
 

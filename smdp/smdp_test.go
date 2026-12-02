@@ -7,6 +7,8 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"errors"
+	"io"
+	"net"
 	"reflect"
 	"testing"
 
@@ -55,6 +57,42 @@ func TestActivationAuthenticatesTheCardAndReleasesTheProfile(t *testing.T) {
 	if _, err := otherCard.Open(kept.pkg); err == nil {
 		t.Fatal("another card opened the package")
 	}
+}
+
+func TestAFailedPackageWriteDoesNotSpendTheMatchingID(t *testing.T) {
+	order := testOrder(eid)
+	dep, card := provisioned(t, order)
+	left, right := link.Pipe(link.Params{})
+	errc := make(chan error, 1)
+	go func() {
+		errc <- dep.Server().ServeConn(&failWrite{Conn: right, at: 3})
+	}()
+	if _, err := smdp.Exchange(left, card, host, order.MatchingID); err == nil {
+		t.Fatal("download succeeded")
+	}
+	if err := <-errc; err == nil {
+		t.Fatal("server accepted a package it did not send")
+	}
+	if _, ok := card.Profile(); ok {
+		t.Fatal("card kept a package that was not sent")
+	}
+	if _, err := dial(t, dep.Server(), card, order.MatchingID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type failWrite struct {
+	net.Conn
+	n  int
+	at int
+}
+
+func (f *failWrite) Write(p []byte) (int, error) {
+	f.n++
+	if f.n == f.at {
+		return 0, io.ErrClosedPipe
+	}
+	return f.Conn.Write(p)
 }
 
 func TestServerRejectsAnEUICCFromAnotherCI(t *testing.T) {
